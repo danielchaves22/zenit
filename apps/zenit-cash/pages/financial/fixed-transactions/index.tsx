@@ -84,6 +84,28 @@ export function getFixedTransactionAccountScope(
   return linkedAccountType === 'CREDIT_CARD' ? 'CREDIT_CARD' : 'LIQUID';
 }
 
+export function summarizeActiveFixedTransactions(
+  items: Pick<FixedTransaction, 'isActive' | 'type' | 'amount'>[]
+) {
+  let count = 0;
+  let incomeCents = 0;
+  let expenseCents = 0;
+
+  for (const item of items) {
+    if (!item.isActive) continue;
+
+    count += 1;
+    const cents = Math.round(Number(item.amount) * 100);
+    if (item.type === 'INCOME') {
+      incomeCents += cents;
+    } else {
+      expenseCents += cents;
+    }
+  }
+
+  return { count, income: incomeCents / 100, expense: expenseCents / 100 };
+}
+
 export function sortFixedTransactions(
   items: FixedTransaction[],
   sortKey: FixedTransactionSortKey | null,
@@ -138,7 +160,7 @@ function FixedTransactionsPageInner() {
   const { addToast } = useToast();
   const confirmation = useConfirmation();
 
-  const [items, setItems] = useState<FixedTransaction[]>([]);
+  const [items, setItems] = useState<FixedTransaction[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [includeInactive, setIncludeInactive] = useState(false);
   const [selectedTypes, setSelectedTypes] = useState<FixedTransactionType[]>([
@@ -151,7 +173,7 @@ function FixedTransactionsPageInner() {
   const [sortDirection, setSortDirection] = useState<FixedTransactionSortDirection>('asc');
 
   const filteredItems = useMemo(() => {
-    if (selectedTypes.length === 0 || selectedAccountScopes.length === 0) {
+    if (!items || selectedTypes.length === 0 || selectedAccountScopes.length === 0) {
       return [];
     }
 
@@ -161,6 +183,11 @@ function FixedTransactionsPageInner() {
         selectedAccountScopes.includes(getFixedTransactionAccountScope(item))
     );
   }, [items, selectedAccountScopes, selectedTypes]);
+
+  const activeSummary = useMemo(
+    () => summarizeActiveFixedTransactions(filteredItems),
+    [filteredItems]
+  );
 
   const sortedItems = useMemo(
     () => sortFixedTransactions(filteredItems, sortKey, sortDirection),
@@ -346,9 +373,30 @@ function FixedTransactionsPageInner() {
           </div>
         </div>
 
+        {!loading && items && (
+          <dl className="mb-4 flex flex-wrap gap-x-8 gap-y-2 rounded-lg bg-elevated px-4 py-3">
+            <div>
+              <dt className="text-sm text-text-muted">Fixas ativas</dt>
+              <dd className="text-lg font-semibold tabular-nums text-text">{activeSummary.count}</dd>
+            </div>
+            <div>
+              <dt className="text-sm text-text-muted">Receitas fixas ativas</dt>
+              <dd className="text-lg font-semibold tabular-nums text-tone-green">
+                {formatCurrency(activeSummary.income)}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-sm text-text-muted">Despesas fixas ativas</dt>
+              <dd className="text-lg font-semibold tabular-nums text-tone-red">
+                {formatCurrency(activeSummary.expense)}
+              </dd>
+            </div>
+          </dl>
+        )}
+
         {loading ? (
           <div className="py-8 text-center text-text-muted">Carregando transações fixas...</div>
-        ) : items.length === 0 ? (
+        ) : !items?.length ? (
           <div className="py-12 text-center">
             <Repeat size={42} className="mx-auto mb-3 text-text-subtle" />
             <p className="mb-4 text-text-muted">Nenhuma transação fixa cadastrada</p>

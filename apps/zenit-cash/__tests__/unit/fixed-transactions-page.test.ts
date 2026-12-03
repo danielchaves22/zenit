@@ -1,10 +1,27 @@
 import { describe, expect, it } from 'vitest'
 import {
   getFixedTransactionAccountScope,
-  sortFixedTransactions
+  sortFixedTransactions,
+  summarizeActiveFixedTransactions
 } from '@/pages/financial/fixed-transactions'
 
 describe('fixed transactions page helpers', () => {
+  it('counts active templates and totals their income and expenses separately', () => {
+    const summary = summarizeActiveFixedTransactions([
+      { isActive: true, type: 'INCOME', amount: '1200.50' },
+      { isActive: true, type: 'EXPENSE', amount: '0.10' },
+      { isActive: true, type: 'EXPENSE', amount: '0.20' },
+      { isActive: false, type: 'EXPENSE', amount: '70.00' },
+      { isActive: false, type: 'INCOME', amount: '100.00' }
+    ])
+
+    expect(summary).toEqual({ count: 3, income: 1200.5, expense: 0.3 })
+  })
+
+  it('shows zero totals when no templates match', () => {
+    expect(summarizeActiveFixedTransactions([])).toEqual({ count: 0, income: 0, expense: 0 })
+  })
+
   it('classifies credit card fixed expenses as card entries', () => {
     expect(
       getFixedTransactionAccountScope({

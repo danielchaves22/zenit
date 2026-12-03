@@ -109,6 +109,10 @@ vi.mock('@/utils/categoryIcons', () => ({
   CategoryIcon: () => <span data-testid="category-icon" />
 }));
 
+function monthKey(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+}
+
 function emptyPlan(month: string) {
   return {
     access: { canRead: true as const, canManage: true },
@@ -218,14 +222,17 @@ describe('MonthlyCategoryPlanning', () => {
   it('creates a fixed planning starting in a selected future month', async () => {
     const user = userEvent.setup();
     const onMonthChange = vi.fn();
+    const today = new Date();
+    const currentMonth = monthKey(today);
+    const nextMonth = monthKey(new Date(today.getFullYear(), today.getMonth() + 1, 1));
     getPlanMock.mockImplementation((month: string) => Promise.resolve(emptyPlan(month)));
-    createPlanMock.mockResolvedValue(planWithFuel('2026-10', '500.00', true));
+    createPlanMock.mockResolvedValue(planWithFuel(nextMonth, '500.00', true));
 
-    render(<MonthlyCategoryPlanning month="2026-09" onMonthChange={onMonthChange} />);
+    render(<MonthlyCategoryPlanning month={currentMonth} onMonthChange={onMonthChange} />);
 
     await user.selectOptions(await screen.findByLabelText('Tipo'), 'FIXED_MONTHLY');
-    await user.selectOptions(screen.getByLabelText('Começa em'), '2026-10');
-    await waitFor(() => expect(getPlanMock).toHaveBeenCalledWith('2026-10', { planOnly: true }));
+    await user.selectOptions(screen.getByLabelText('Começa em'), nextMonth);
+    await waitFor(() => expect(getPlanMock).toHaveBeenCalledWith(nextMonth, { planOnly: true }));
     await user.selectOptions(screen.getByLabelText('Categoria ou grupo'), '10');
     await user.clear(screen.getByLabelText('Limite mensal'));
     await user.type(screen.getByLabelText('Limite mensal'), '500.00');
@@ -233,13 +240,13 @@ describe('MonthlyCategoryPlanning', () => {
 
     await waitFor(() => {
       expect(createPlanMock).toHaveBeenCalledWith({
-        month: '2026-10',
+        month: nextMonth,
         categoryId: 10,
         limitAmount: '500.00',
         includeChildren: true,
         kind: 'FIXED_MONTHLY'
       });
-      expect(onMonthChange).toHaveBeenCalledWith('2026-10');
+      expect(onMonthChange).toHaveBeenCalledWith(nextMonth);
     });
   });
 

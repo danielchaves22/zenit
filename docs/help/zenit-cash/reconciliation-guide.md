@@ -39,7 +39,9 @@ Em **Conexão do banco emissor**, confira o banco sugerido ou escolha outra cone
 
 Na conciliação do cartão, clique em **Consultar Open Finance** e escolha a fatura pelo vencimento. Se o fechamento for em um mês e o vencimento no seguinte, a referência do Cash continua sendo o mês do fechamento. Confira o total do banco e a diferença para o Cash. Faturas já pagas no Cash ficam bloqueadas. A seção **Sem fatura identificada** mostra para consulta os movimentos dos últimos 60 dias que o banco ainda não associou a uma fatura.
 
-Revise cada correspondência, confirme compras existentes e escolha o que importar. Classifique créditos e estornos separadamente. Pagamentos de fatura são informativos. Ao importar uma parcela, o Cash registra apenas a parcela exibida. As classificações e descrições confirmadas servem de referência para sugestões futuras.
+Revise cada correspondência, confirme compras existentes e escolha o que importar. Classifique créditos e estornos separadamente. Pagamentos de fatura são informativos. Ao importar uma parcela, o Cash registra apenas a parcela exibida.
+
+Ao sugerir uma descrição para uma nova despesa de cartão, o Cash também sugere a categoria mais usada com essa descrição nas contas e cartões que você pode consultar no espaço. Se houver empate, prevalece a categoria do lançamento mais recente. Você pode alterar os dois campos antes de importar. Essa regra vale para faturas do Open Finance e de arquivos.
 
 Se a fatura mudar antes da confirmação, consulte de novo. Para uma referência já em conciliação, confirme a substituição da sessão somente se quiser trocar sua origem. Os lançamentos já criados no Cash são preservados.
 

@@ -799,6 +799,55 @@ describe('CreditCardReconciliationPage comparison views', () => {
       expect(screen.queryByRole('button', { name: /Solicitar parecer da IA/ })).not.toBeInTheDocument()
     })
 
+    it.each([false, true])('sugere a categoria mais usada com a descrição sem importar o item (histórico local %s)', async (local) => {
+      const frequent = { ...category, id: 8, name: 'Estacionamento' }
+      const fallback = vi.mocked(api.get).getMockImplementation()!
+      vi.mocked(api.get).mockImplementation((url: string) => url === '/financial/categories'
+        ? Promise.resolve({ data: [category, frequent] })
+        : fallback(url))
+      const user = setup()
+      const description = 'Estacionamento da Praça'
+      const reason = 'Categoria usada em 6 lançamentos com esta descrição.'
+      const pendingItem = {
+        ...previewItems[5], sourceDescription: 'Garagem Central', openFinance: { category: 'Parking' },
+        suggestedDescription: description,
+        historyOptions: local ? [{ description, categoryId: category.id, categoryName: category.name, count: 1 }] : [],
+        categorySuggestion: {
+          ...previewItems[5].categorySuggestion, categoryId: frequent.id, categoryName: frequent.name,
+          source: 'HISTORY', descriptionFrequency: 6, reason
+        }
+      }
+      vi.mocked(api.post).mockResolvedValueOnce({ data: buildWorkspace({
+        sourcePreview: { ...sourcePreview, items: [bankItem, pendingItem] }
+      }) })
+      await user.click(await screen.findByRole('button', { name: 'Consultar Open Finance' }))
+      await user.selectOptions(await screen.findByRole('combobox', { name: 'Fatura no Open Finance' }), bills.bills[0].key)
+      await user.click(screen.getByRole('button', { name: 'Analisar fatura' }))
+      const pending = within((await screen.findByText(pendingItem.sourceDescription)).closest('section')!)
+      const field = pending.getByRole('combobox', { name: 'Categoria do lancamento' })
+      const name = pending.getByRole('textbox', { name: 'Descrição a lançar' })
+      expect(name).toHaveValue(description)
+      expect(field).toHaveValue('8')
+      expect(pending.getByText(reason)).toBeVisible()
+      expect(pending.queryByText(/Sugestão inicial/)).not.toBeInTheDocument()
+      expect(pending.getByRole('checkbox')).not.toBeChecked()
+      expect(api.post).toHaveBeenCalledTimes(1)
+
+      if (local) {
+        await user.type(name, ' Sul')
+        expect(pending.queryByText(reason)).not.toBeInTheDocument()
+        await user.keyboard('{Backspace}{Backspace}{Backspace}{Backspace}')
+        expect(pending.getByText(reason)).toBeVisible()
+        await user.selectOptions(field, '7')
+        expect(pending.queryByText(reason)).not.toBeInTheDocument()
+      }
+      await user.click(pending.getByRole('button', { name: 'Importar este item' }))
+      expect(api.post).toHaveBeenLastCalledWith('/financial/credit-cards/1/reconciliation/sessions/301/commit', {
+        expectedRevision: 1,
+        selectedItems: [{ itemId: 'bank-pending', action: 'IMPORT', description, categoryId: local ? category.id : frequent.id }]
+      })
+    })
+
     it('aceita emissor sem arquivo e usa a referência por fechamento quando o vencimento é no mês seguinte', async () => {
       const user = setup({ unsupported: true, crossMonth: true })
       await user.click(await screen.findByRole('button', { name: 'Consultar Open Finance' }))

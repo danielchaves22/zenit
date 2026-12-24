@@ -18,7 +18,10 @@ import {
   normalizeCreditCardHistoryDescription,
   type CreditCardDescriptionHistoryOption
 } from './credit-card-reconciliation-history.service';
-import { loadReconciliationDescriptionSuggestions } from './reconciliation-description-suggestion.service';
+import {
+  loadExpenseCategoriesByDescription,
+  loadReconciliationDescriptionSuggestions
+} from './reconciliation-description-suggestion.service';
 import { logger } from '../utils/logger';
 import { parseDecimal } from '../utils/money';
 import { parseCreditCardOfx } from './credit-card-ofx-parser';
@@ -3055,22 +3058,36 @@ export async function addReconciliationDescriptionSuggestions(
     .filter(item => item.canImport || item.canImportAsCredit)
     .map(item => item.sourceDescription))];
   let descriptions = new Map<string, string>();
+  let categories: Awaited<ReturnType<typeof loadExpenseCategoriesByDescription>> = new Map();
+  const expenseName = (item: ReconciliationPreviewItem) =>
+    item.canImport ? descriptions.get(item.sourceDescription) ?? item.historyOptions?.[0]?.description : undefined;
   if (sourceDescriptions.length) {
     try {
       descriptions = await loadReconciliationDescriptionSuggestions({ ...context, sourceDescriptions });
+      const names = [...new Set(items.map(expenseName).filter((name): name is string => !!name?.trim()))];
+      if (names.length) categories = await loadExpenseCategoriesByDescription({ ...context, descriptions: names });
     } catch (error) {
-      logger.warn('Sugestões de descrição indisponíveis na conciliação de cartão', {
+      logger.warn('Histórico de sugestões indisponível na conciliação de cartão', {
         errorType: error instanceof Error ? error.name : 'UnknownError'
       });
     }
   }
 
-  return items.map(item => ({
-    ...item,
-    suggestedDescription: item.canImport || item.canImportAsCredit
-      ? descriptions.get(item.sourceDescription) ?? null
-      : null
-  }));
+  return items.map(item => {
+    const category = categories.get(expenseName(item) ?? '');
+    const count = category?.descriptionFrequency;
+    return {
+      ...item,
+      suggestedDescription: item.canImport || item.canImportAsCredit
+        ? descriptions.get(item.sourceDescription) ?? null
+        : null,
+      categorySuggestion: category ? {
+        ...category,
+        source: 'HISTORY' as const,
+        reason: `Categoria usada em ${count} ${count === 1 ? 'lançamento' : 'lançamentos'} com esta descrição.`
+      } : item.categorySuggestion
+    };
+  });
 }
 
 export default class CreditCardStatementReconciliationService {

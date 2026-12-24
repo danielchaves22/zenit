@@ -76,6 +76,47 @@ export async function loadReconciliationDescriptionSuggestions({
   return new Map(rows.map(row => [row.source, row.description]));
 }
 
+type ExpenseCategoryFrequency = {
+  categoryId: number;
+  categoryName: string;
+  categoryColor: string;
+  categoryIcon: string;
+  descriptionFrequency: number;
+};
+
+// Count actual Cash expenses for the full suggested name, including manually entered
+// transactions. Distinct labels in one statement must not multiply the votes.
+export async function loadExpenseCategoriesByDescription({
+  companyId, userId, descriptions, existingTx
+}: Omit<DescriptionSuggestionRequest, 'sourceDescriptions'> & { descriptions: string[] }) {
+  const choices = new Map<string, ExpenseCategoryFrequency>();
+  if (!descriptions.length) return choices;
+  const rows = await (existingTx ?? prisma).$queryRaw<Array<ExpenseCategoryFrequency & { description: string }>>`
+    WITH requested AS (
+      SELECT label, lower(btrim(label)) AS name FROM unnest(${descriptions}::text[]) AS inputs(label)
+    ), visible AS (${visibleAccounts(companyId, userId)}), counts AS (
+      SELECT lower(btrim(t.description)) AS name, t."categoryId", count(*)::int AS uses,
+             max(t.date) AS latest, max(t.id) AS last_id
+      FROM "FinancialTransaction" t
+      JOIN visible a ON a.id = t."fromAccountId"
+      JOIN "FinancialCategory" c ON c.id = t."categoryId" AND c."companyId" = t."companyId" AND c.type = 'EXPENSE'
+      WHERE t."companyId" = ${companyId} AND t.type = 'EXPENSE' AND t."entryKind" = 'NORMAL'
+        AND t."archivedAt" IS NULL AND t.status <> 'CANCELED' AND NOT t."isExternalCreditCardSettlement"
+        AND (t."toAccountId" IS NULL OR t."toAccountId" IN (SELECT id FROM visible))
+        AND lower(btrim(t.description)) IN (SELECT name FROM requested WHERE name <> '')
+      GROUP BY lower(btrim(t.description)), t."categoryId"
+    ), preferred AS (
+      SELECT DISTINCT ON (name) name, "categoryId", uses
+      FROM counts ORDER BY name, uses DESC, latest DESC, last_id DESC
+    )
+    SELECT r.label AS description, c.id AS "categoryId", c.name AS "categoryName",
+           c.color AS "categoryColor", c.icon AS "categoryIcon", p.uses AS "descriptionFrequency"
+    FROM requested r JOIN preferred p USING (name) JOIN "FinancialCategory" c ON c.id = p."categoryId"
+  `;
+  for (const { description, ...choice } of rows) choices.set(description, choice);
+  return choices;
+}
+
 // Only one-to-one confirmations are examples. Read the current transaction so an edit,
 // undo or revoked account grant takes effect without retaining a second copy of history.
 export async function openFinanceSuggestion(companyId: number, userId: number, itemId: number) {

@@ -1,7 +1,10 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import { createHash, randomUUID } from 'crypto';
 import { normalizeCreditCardHistoryDescription } from '../../src/services/credit-card-reconciliation-history.service';
-import { loadReconciliationDescriptionSuggestions } from '../../src/services/reconciliation-description-suggestion.service';
+import {
+  loadExpenseCategoriesByDescription,
+  loadReconciliationDescriptionSuggestions
+} from '../../src/services/reconciliation-description-suggestion.service';
 
 const db = new PrismaClient();
 const date = new Date('2026-11-01T00:00:00Z');
@@ -57,6 +60,41 @@ async function check(run: (tx: Prisma.TransactionClient) => Promise<void>) {
 }
 
 afterAll(() => db.$disconnect());
+
+it('counts only visible expenses with the full description and breaks ties by most recent use', () => check(async tx => {
+  const { companyId, userId, bank, card, hidden, grant } = await fixture(tx);
+  const createCategory = (name: string) => tx.financialCategory.create({ data: { companyId, name, type: 'EXPENSE' } });
+  const first = await createCategory('Transporte');
+  const second = await createCategory('Viagens');
+  const label = 'Estacionamento da Praça';
+  const load = () => loadExpenseCategoriesByDescription({
+    companyId, userId, descriptions: [label, label.toUpperCase(), label, 'Estacionamento'], existingTx: tx
+  });
+  const expense = { companyId, createdBy: userId, fromAccountId: bank.id, type: 'EXPENSE' as const,
+    categoryId: first.id, description: label, amount: 10, date };
+  await tx.financialTransaction.createMany({ data: [
+    expense,
+    { ...expense, categoryId: second.id, date: new Date('2026-11-02Z'), fromAccountId: card.id },
+    { ...expense, description: label + ' central' },
+    { ...expense, fromAccountId: hidden.id },
+    { ...expense, toAccountId: hidden.id },
+    { ...expense, archivedAt: date },
+    { ...expense, status: 'CANCELED' },
+    { ...expense, type: 'INCOME' },
+    { ...expense, entryKind: 'BALANCE_ADJUSTMENT' },
+    { ...expense, categoryId: null }
+  ] });
+  const tied = await load();
+  expect(tied.size).toBe(2);
+  expect(tied.get(label)).toMatchObject({ categoryId: second.id, descriptionFrequency: 1 });
+  expect(tied.get(label.toUpperCase())).toEqual(tied.get(label));
+  await tx.financialTransaction.create({ data: { ...expense, description: '  ' + label.toLowerCase() + '  ' } });
+  expect((await load()).get(label)).toMatchObject({ categoryId: first.id, descriptionFrequency: 2 });
+  await tx.userFinancialAccountAccess.deleteMany({ where: { userId, financialAccountId: bank.id } });
+  expect((await load()).get(label)).toMatchObject({ categoryId: second.id, descriptionFrequency: 1 });
+  await tx.userAppGrant.update({ where: { id: grant.id }, data: { granted: false } });
+  expect(await load()).toEqual(new Map());
+}));
 
 it('selects the latest visible explicit decision in either module and drops undone or ambiguous links', () => check(async tx => {
   const f = await fixture(tx);

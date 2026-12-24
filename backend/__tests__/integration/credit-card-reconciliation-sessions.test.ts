@@ -254,6 +254,42 @@ describe('Credit-card reconciliation persisted sessions', () => {
       expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(1);
     });
 
+    it('suggests the most frequent category for the Cash name on an Open Finance purchase and refreshes it on resume', async () => {
+      const service = CreditCardReconciliationSessionService;
+      const description = 'Estacionamento do centro';
+      const bank = await prisma.financialAccount.create({ data: { name: 'Conta', type: 'CHECKING', companyId } });
+      const frequent = await prisma.financialCategory.create({ data: { name: 'Estacionamento', type: 'EXPENSE', companyId } });
+      const july = await service.start(context, {
+        sourceType: 'NUBANK_CSV', targetReferenceYear: 2026, targetReferenceMonth: 7,
+        fileName: 'julho.csv', fileBase64: nubankFile([['2026-07-04', purchase.description, '19,00']])
+      });
+      await service.commit(context, july.session.id, july.session.revision,
+        [{ itemId: july.preview.items[0].id, action: 'IMPORT', description, categoryId }]);
+      const august = await service.start(context, input);
+      const expense = august.preview.items.find(row => row.canImport)!;
+      expect(expense).toMatchObject({ suggestedDescription: description, categorySuggestion: {
+        categoryId, descriptionFrequency: 1, reason: 'Categoria usada em 1 lançamento com esta descrição.'
+      } });
+      await prisma.financialTransaction.createMany({
+        data: Array.from({ length: 6 }, (_, i) => ({
+          companyId, createdBy: userId, description, type: 'EXPENSE' as const, fromAccountId: bank.id,
+          categoryId: frequent.id, date: new Date(Date.UTC(2026, 0, i + 1)), amount: 12
+        }))
+      });
+      const refreshed = await service.get(context, 2026, 8);
+      expect(refreshed.preview!.items.find(row => row.id === expense.id)).toMatchObject({
+        suggestedDescription: description, progress: { resolution: 'PENDING' }, matchedTransactions: [],
+        categorySuggestion: {
+          source: 'HISTORY', categoryId: frequent.id, categoryName: frequent.name, descriptionFrequency: 6
+        }
+      });
+      const stored = await prisma.creditCardReconciliationItem.findFirstOrThrow({
+        where: { sessionId: august.session.id, sourceItemId: expense.id }
+      });
+      expect(stored.snapshot).not.toHaveProperty('categorySuggestion.descriptionFrequency');
+      expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(7);
+    });
+
     it('keeps distinct charges of equal value and waits for a credit to be reviewed', async () => {
       const service = CreditCardReconciliationSessionService;
       const other = { ...purchase, id: 'purchase-2' };

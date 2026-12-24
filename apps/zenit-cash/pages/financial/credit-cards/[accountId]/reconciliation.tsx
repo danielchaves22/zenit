@@ -264,6 +264,7 @@ interface ReconciliationPreviewItem {
     categoryIcon: string | null;
     source: ReconciliationSuggestionSource | null;
     reason: string | null;
+    descriptionFrequency?: number;
   };
   matchedTransactions: ReconciliationMatchedTransaction[];
   operationalMatchState?:
@@ -1251,9 +1252,12 @@ function getSystemTransactionDateLabel(transaction: ReconciliationInvoiceSystemT
 
 function initialItemDraft(item: ReconciliationPreviewItem): ReconciliationItemDraft {
   const option = item.historyOptions?.[0];
+  const categoryId = option && !item.categorySuggestion.descriptionFrequency
+    ? option.categoryId
+    : item.categorySuggestion.categoryId;
   return {
     description: item.suggestedDescription ?? option?.description ?? item.sourceDescription,
-    categoryId: String((option ? option.categoryId : item.categorySuggestion.categoryId) ?? '')
+    categoryId: String(categoryId ?? '')
   };
 }
 
@@ -1282,7 +1286,12 @@ function ExpenseDraftEditor({
   const commonDescription = options.length > 1 && options.every((option) =>
     option.description.localeCompare(options[0].description, 'pt-BR', { sensitivity: 'base' }) === 0
   ) ? options[0].description : null;
-  const sourceLabel = getSuggestionSourceLabel(item.categorySuggestion.source);
+  const { categorySuggestion } = item;
+  const byFrequency = Boolean(categorySuggestion.descriptionFrequency);
+  const sourceLabel = getSuggestionSourceLabel(categorySuggestion.source);
+  const showReason = byFrequency
+    ? draft.description === initialItemDraft(item).description && draft.categoryId === String(categorySuggestion.categoryId)
+    : !options.length;
   return (
     <div className="mt-4 min-w-0 border-t border-border pt-3">
       {compact && (
@@ -1334,7 +1343,7 @@ function ExpenseDraftEditor({
                           {!commonDescription && `${option.description} · `}{option.categoryName || 'Sem categoria'}
                         </span>
                         <span className="block text-xs text-text-muted">
-                          {index === 0 && (option.lastConfirmedAt ? 'Última escolha · ' : 'Sugestão inicial · ')}
+                          {index === 0 && (option.lastConfirmedAt ? 'Última escolha · ' : !byFrequency && 'Sugestão inicial · ')}
                           {option.count} {option.count === 1 ? 'uso' : 'usos'}
                         </span>
                       </span>
@@ -1370,11 +1379,11 @@ function ExpenseDraftEditor({
                 placeholder={categoriesLoading ? 'Carregando categorias...' : 'Selecione a categoria'}
                 disabled={disabled || categoriesLoading}
               />
-              {!options.length && sourceLabel && (
+              {!byFrequency && !options.length && sourceLabel && (
                 <p className="mt-2 text-sm text-text-muted">Sugestão inicial por {sourceLabel.toLowerCase()}.</p>
               )}
-              {!options.length && item.categorySuggestion.reason && (
-                <p className="mt-1 text-sm text-text-subtle">{item.categorySuggestion.reason}</p>
+              {showReason && categorySuggestion.reason && (
+                <p className="mt-1 text-sm text-text-subtle">{categorySuggestion.reason}</p>
               )}
               {!draft.categoryId && <p className="mt-2 text-sm text-tone-amber">Escolha a categoria antes de importar este item.</p>}
             </div>

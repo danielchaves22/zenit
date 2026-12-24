@@ -60,6 +60,8 @@ export type CreditCardReconciliationCategorySuggestion = {
   reason: string | null;
   // Session snapshots keep ordinary suggestions, while confirmed link history is reloaded on review.
   fromConfirmedHistory?: true;
+  // Per-viewer frequency for the suggested Cash description, never a shared session default.
+  descriptionFrequency?: number;
 };
 
 const CATEGORY_SEMANTIC_ALIASES: Array<{

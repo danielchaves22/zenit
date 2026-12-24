@@ -939,24 +939,76 @@ describe('Credit card statement reconciliation service', () => {
       __private__.buildPreviewItems(parsed, transactions, new Map([[item.id, fallback]]), new Map(),
         new Map([[item.id, options]]))[0];
 
-    it('enriches expense and credit drafts in one lookup without changing local categories or match candidates', async () => {
+    it('looks up unique expense names in one batch and keeps the existing categories when none match', async () => {
       const debit = preview([learned]);
       const credit = { ...debit, id: 'credit', sourceDescription: 'ESTORNO', canImport: false, canImportAsCredit: true };
       const ineligible = { ...debit, id: 'total', canImport: false, canImportAsCredit: false };
       const unknown = { ...debit, id: 'other', sourceDescription: 'OUTRO' };
       const lookup = jest.spyOn(descriptionSuggestions, 'loadReconciliationDescriptionSuggestions')
         .mockResolvedValue(new Map([[debit.sourceDescription, 'Nome mais recente'], ['ESTORNO', 'Devolução']]));
+      const categories = jest.spyOn(descriptionSuggestions, 'loadExpenseCategoriesByDescription').mockResolvedValue(new Map());
       try {
         const rows = [debit, credit, ineligible, unknown, { ...debit, id: 'duplicate' }];
         const result = await addReconciliationDescriptionSuggestions(rows, { companyId: 99, userId: 42 });
         expect(lookup).toHaveBeenCalledTimes(1);
         expect(lookup).toHaveBeenCalledWith({ companyId: 99, userId: 42, sourceDescriptions: [debit.sourceDescription, 'ESTORNO', 'OUTRO'] });
+        expect(categories).toHaveBeenCalledTimes(1);
+        expect(categories).toHaveBeenCalledWith({
+          companyId: 99, userId: 42, descriptions: ['Nome mais recente', learned.description]
+        });
         expect(result).toEqual(rows.map((row, i) => ({
           ...row, suggestedDescription: ['Nome mais recente', 'Devolução', null, null, 'Nome mais recente'][i]
         })));
         expect(debit).not.toHaveProperty('suggestedDescription');
       } finally {
         lookup.mockRestore();
+        categories.mockRestore();
+      }
+    });
+
+    it('prefers the category of the suggested name to a different card default and leaves credits alone', async () => {
+      const debit = preview([other]);
+      const credit = { ...debit, id: 'credit', canImport: false, canImportAsCredit: true };
+      const lookup = jest.spyOn(descriptionSuggestions, 'loadReconciliationDescriptionSuggestions')
+        .mockResolvedValue(new Map([[debit.sourceDescription, learned.description]]));
+      const categories = jest.spyOn(descriptionSuggestions, 'loadExpenseCategoriesByDescription')
+        .mockResolvedValue(new Map([[learned.description, {
+          categoryId: learned.categoryId, categoryName: learned.categoryName,
+          categoryColor: '#ABCDEF', categoryIcon: 'tag', descriptionFrequency: 6
+        }]]));
+      try {
+        const [expense, refund] = await addReconciliationDescriptionSuggestions([debit, credit], { companyId: 99, userId: 42 });
+        expect(expense).toMatchObject({
+          suggestedDescription: learned.description,
+          categorySuggestion: {
+            source: 'HISTORY', categoryId: learned.categoryId, descriptionFrequency: 6,
+            reason: 'Categoria usada em 6 lançamentos com esta descrição.'
+          },
+          historyOptions: [other], matchedTransactions: debit.matchedTransactions
+        });
+        expect(refund.categorySuggestion).toEqual(debit.categorySuggestion);
+        expect(debit.categorySuggestion.categoryId).toBe(other.categoryId);
+      } finally {
+        lookup.mockRestore();
+        categories.mockRestore();
+      }
+    });
+
+    it('keeps the description and original suggestion if the category count fails', async () => {
+      const row = preview([]);
+      const lookup = jest.spyOn(descriptionSuggestions, 'loadReconciliationDescriptionSuggestions')
+        .mockResolvedValue(new Map([[row.sourceDescription, learned.description]]));
+      const categories = jest.spyOn(descriptionSuggestions, 'loadExpenseCategoriesByDescription')
+        .mockRejectedValue(new Error(learned.description));
+      const log = jest.spyOn(logger, 'warn').mockImplementation(() => logger);
+      try {
+        await expect(addReconciliationDescriptionSuggestions([row], { companyId: 99, userId: 42 }))
+          .resolves.toEqual([{ ...row, suggestedDescription: learned.description }]);
+        expect(JSON.stringify(log.mock.calls)).not.toContain(learned.description);
+      } finally {
+        lookup.mockRestore();
+        categories.mockRestore();
+        log.mockRestore();
       }
     });
 

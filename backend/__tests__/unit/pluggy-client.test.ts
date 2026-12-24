@@ -291,6 +291,25 @@ describe('Pluggy Passport (simulado)', () => {
       expect(http.mock.calls[5][0]).toBe(base + '/v2/transactions?accountId=card-1&after=abc%2B%2F%3D');
     });
 
+    it.each([
+      [199.7299, '199.73'], [199.731, '199.73'], [1.005, '1.01'], ['-1.0050', '-1.01']
+    ])('normaliza o total da fatura do Nubank em centavos (%s)', async (totalAmount, expected) => {
+      allowCard();
+      bills({ totalAmount });
+      answer({ next: null, results: [purchase] });
+      const statement = await selected();
+      expect(statement.bills[0].totalAmount).toBe(expected);
+      expect(statement.selected?.totalAmount).toBe(expected);
+      expect(statement.movements[0].amount).toBe('19.90');
+    });
+
+    it('mantém a exigência de centavos inteiros para cada compra', async () => {
+      allowCard();
+      bills({ totalAmount: 199.7299 });
+      answer({ next: null, results: [{ ...purchase, amount: 19.901 }] });
+      await expect(selected()).rejects.toThrow('inconsistentes');
+    });
+
     it('não lê movimentos se a seleção não existir nas faturas atuais', async () => {
       allowCard();
       bills({ id: 'other' });
@@ -300,7 +319,8 @@ describe('Pluggy Passport (simulado)', () => {
       expect(http).toHaveBeenCalledTimes(4);
     });
 
-    it.each([{ totalAmountCurrencyCode: 'USD' }, { dueDate: '2026-02-31' }, { accountId: 'other' }])(
+    it.each([{ totalAmountCurrencyCode: 'USD' }, { dueDate: '2026-02-31' }, { accountId: 'other' },
+      { totalAmount: '199,73' }, { totalAmount: '9999999999999.999' }])(
       'rejeita faturas inconsistentes (%j)', async partial => {
         allowCard();
         bills(partial);

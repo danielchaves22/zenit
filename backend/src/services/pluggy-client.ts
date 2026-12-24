@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { statementMoney } from './bank-statement-parser';
 
@@ -32,6 +33,12 @@ const calendarDay = z.string().date().or(z.string().datetime({ offset: true, loc
   .transform(value => value.slice(0, 10));
 const money = z.union([z.number().finite(), z.string()]).transform(String)
   .pipe(z.string().regex(/^-?\d{1,13}(?:\.\d{1,2})?$/)).transform(s => statementMoney(s));
+// Nubank can report a bill total with fractional cents. Round only this reference
+// total in decimal arithmetic, keeping the strict cents check on each movement.
+const billTotal = z.union([z.number().finite(), z.string()]).transform(String)
+  .pipe(z.string().regex(/^-?\d{1,13}(?:\.\d{1,16})?$/))
+  .transform(value => new Prisma.Decimal(value).toFixed(2, Prisma.Decimal.ROUND_HALF_UP))
+  .pipe(money);
 const optionalText = z.string().nullish();
 const product = z.object({ isUpdated: z.boolean().optional() }).nullish();
 const itemSchema = z.object({
@@ -69,7 +76,7 @@ const billsPage = z.object({
   page: z.number().int().positive(), totalPages: z.number().int().min(0).max(50),
   total: z.number().int().nonnegative().optional(),
   results: z.array(z.object({
-    id, accountId: id.optional(), dueDate: calendarDay, totalAmount: money,
+    id, accountId: id.optional(), dueDate: calendarDay, totalAmount: billTotal,
     totalAmountCurrencyCode: z.literal('BRL')
   })).max(500)
 });

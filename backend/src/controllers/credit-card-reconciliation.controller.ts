@@ -7,6 +7,8 @@ import CreditCardReconciliationSessionService, {
 } from '../services/credit-card-reconciliation-session.service';
 import { CreditCardReconciliationValueAnalysisError } from '../services/credit-card-reconciliation-value-analysis.service';
 import { logger } from '../utils/logger';
+import { OpenFinanceError } from '../services/open-finance-access';
+import { PluggyError } from '../services/pluggy-client';
 
 function getUserContext(req: Request): { companyId: number; userId: number } {
   // @ts-ignore
@@ -20,7 +22,12 @@ function getUserContext(req: Request): { companyId: number; userId: number } {
 }
 
 function handleSessionError(res: Response, error: any, fallback: string) {
-  logger.error(fallback, error);
+  if (error instanceof OpenFinanceError) return res.status(error.status).json({ error: error.message });
+  if (error instanceof PluggyError) return res.status(502).json({ error: error.message });
+  logger.error(fallback, { type: error?.name, code: error?.code });
+  if (error?.name === 'PrismaClientKnownRequestError' || error?.name === 'PrismaClientValidationError') {
+    return res.status(409).json({ error: 'Não foi possível concluir a conciliação. Atualize a fatura e confira os lançamentos.' });
+  }
 
   if (error instanceof CreditCardReconciliationItemCommitError) {
     return res.status(400).json({
@@ -93,7 +100,7 @@ export async function startCreditCardReconciliationSession(req: Request, res: Re
     const { companyId, userId } = getUserContext(req);
     const accountId = Number(req.params.accountId);
     const workspace = await CreditCardReconciliationSessionService.start(
-      { accountId, companyId, userId },
+      { accountId, companyId, userId, role: req.user.role, appKey: req.user.appKey },
       req.body
     );
     return res.status(200).json(workspace);
@@ -104,10 +111,11 @@ export async function startCreditCardReconciliationSession(req: Request, res: Re
 
 export async function getCreditCardReconciliationSession(req: Request, res: Response) {
   try {
+    res.set('Cache-Control', 'private, no-store');
     const { companyId, userId } = getUserContext(req);
     const accountId = Number(req.params.accountId);
     const workspace = await CreditCardReconciliationSessionService.get(
-      { accountId, companyId, userId },
+      { accountId, companyId, userId, role: req.user.role, appKey: req.user.appKey },
       Number(req.params.referenceYear),
       Number(req.params.referenceMonth)
     );
@@ -122,7 +130,7 @@ export async function analyzeCreditCardReconciliationValues(req: Request, res: R
     const { companyId, userId } = getUserContext(req);
     const accountId = Number(req.params.accountId);
     const result = await CreditCardReconciliationSessionService.analyzeValues(
-      { accountId, companyId, userId },
+      { accountId, companyId, userId, role: req.user.role, appKey: req.user.appKey },
       Number(req.params.sessionId),
       req.body.expectedRevision
     );
@@ -137,7 +145,7 @@ export async function commitCreditCardReconciliationSession(req: Request, res: R
     const { companyId, userId } = getUserContext(req);
     const accountId = Number(req.params.accountId);
     const workspace = await CreditCardReconciliationSessionService.commit(
-      { accountId, companyId, userId },
+      { accountId, companyId, userId, role: req.user.role, appKey: req.user.appKey },
       Number(req.params.sessionId),
       req.body.expectedRevision,
       req.body.selectedItems
@@ -153,7 +161,7 @@ export async function decideCreditCardReconciliationItem(req: Request, res: Resp
     const { companyId, userId } = getUserContext(req);
     const accountId = Number(req.params.accountId);
     const workspace = await CreditCardReconciliationSessionService.decide(
-      { accountId, companyId, userId },
+      { accountId, companyId, userId, role: req.user.role, appKey: req.user.appKey },
       Number(req.params.sessionId),
       req.params.itemId,
       req.body
@@ -169,7 +177,7 @@ export async function updateCreditCardReconciliationSessionStatus(req: Request, 
     const { companyId, userId } = getUserContext(req);
     const accountId = Number(req.params.accountId);
     const workspace = await CreditCardReconciliationSessionService.updateStatus(
-      { accountId, companyId, userId },
+      { accountId, companyId, userId, role: req.user.role, appKey: req.user.appKey },
       Number(req.params.sessionId),
       req.body.expectedRevision,
       req.body.status
@@ -185,7 +193,7 @@ export async function resetCreditCardReconciliationSession(req: Request, res: Re
     const { companyId, userId } = getUserContext(req);
     const accountId = Number(req.params.accountId);
     const result = await CreditCardReconciliationSessionService.reset(
-      { accountId, companyId, userId },
+      { accountId, companyId, userId, role: req.user.role, appKey: req.user.appKey },
       Number(req.params.sessionId),
       req.body.expectedRevision
     );

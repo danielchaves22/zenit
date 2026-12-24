@@ -18,6 +18,7 @@ import { ConfirmationModal } from '@/components/ui/ConfirmationModal';
 import { PageGuard } from '@/components/ui/AccessGuard';
 import { useToast } from '@/components/ui/ToastContext';
 import { useConfirmation } from '@/hooks/useConfirmation';
+import { useCreditCardOpenFinance } from '@/hooks/useCreditCardOpenFinance';
 import api from '@/lib/api';
 import {
   FinancialBank,
@@ -74,6 +75,9 @@ function CreditCardsPageInner() {
   const confirmation = useConfirmation();
   const [cards, setCards] = useState<CreditCardAccount[]>([]);
   const [loading, setLoading] = useState(true);
+  const openFinance = useCreditCardOpenFinance(
+    cards.some((card) => !getCreditCardReconciliationSourceType(card.bank, card.bankCode, card.bankName))
+  );
 
   useEffect(() => {
     void fetchCards();
@@ -262,7 +266,7 @@ function CreditCardsPageInner() {
                           Faturas
                         </Button>
                       </Link>
-                      {reconciliationSourceType && (
+                      {(reconciliationSourceType || openFinance.linkFor(card.id)?.active) && (
                         <Link href={`/financial/credit-cards/${card.id}/reconciliation`}>
                           <Button
                             variant="outline"

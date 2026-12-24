@@ -5,6 +5,7 @@ import { requireAccountAccess } from '../middlewares/financial-access.middleware
 import { requireFeaturePermission } from '../middlewares/feature-permission.middleware';
 import { BankContext } from '../services/bank-reconciliation.service';
 import {
+  cardOptions,
   checkBalance,
   linkAccount,
   listLinks,
@@ -14,12 +15,14 @@ import {
   removeConnection,
   unlink
 } from '../services/open-finance-access';
+import { listCardBills } from '../services/open-finance-card';
 import { importStatement, previewStatement } from '../services/open-finance-statement';
 import { PluggyError } from '../services/pluggy-client';
 
 const router = Router();
 const month = z.string().regex(/^(20\d{2}|21\d{2}|2200)-(0[1-9]|1[0-2])$/);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
+const connectionId = z.number().int().positive().max(2147483647);
 const selection = z
   .object({
     month,
@@ -96,11 +99,19 @@ router.delete(
   '/connections/:id',
   endpoint((owner) => removeConnection(owner, owner.accountId))
 );
+router.post(
+  '/card-options',
+  endpoint((owner, body) => cardOptions(owner, z.object({ connectionId }).strict().parse(body).connectionId))
+);
 router.use('/accounts/:id', requireAccountAccess());
+router.get('/accounts/:id/bills', endpoint(listCardBills));
 router.post('/accounts/:id/options', endpoint(options));
 router.post(
   '/accounts/:id/link',
-  endpoint((c, body) => linkAccount(c, z.object({ key: digest }).strict().parse(body).key))
+  endpoint((c, body) => {
+    const input = z.object({ key: digest, connectionId: connectionId.optional() }).strict().parse(body);
+    return linkAccount(c, input.key, input.connectionId);
+  })
 );
 router.delete('/accounts/:id/link', endpoint(unlink));
 router.post('/accounts/:id/balance', endpoint(checkBalance));

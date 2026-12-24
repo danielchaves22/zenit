@@ -46,6 +46,8 @@ const dayOfMonthSchema = z.coerce
   .optional()
   .nullable();
 
+const creditCardPaymentAccountSchema = z.number().int().positive().max(2147483647).nullable().optional();
+
 const hexColorSchema = z
   .string()
   .regex(/^#[0-9A-Fa-f]{6}$/, 'Cor deve estar no formato #RRGGBB')
@@ -64,6 +66,7 @@ export const createAccountSchema = z
     allowNegativeBalance: z.boolean().optional().default(false),
     creditLimit: moneyLikeSchema,
     cardColor: hexColorSchema,
+    creditCardPaymentAccountId: creditCardPaymentAccountSchema,
     statementClosingDay: dayOfMonthSchema,
     statementDueDay: dayOfMonthSchema
   })
@@ -107,8 +110,9 @@ export const updateAccountSchema = z
     bankId: z.coerce.number().int().positive().optional().nullable(),
     isActive: z.boolean().optional(),
     allowNegativeBalance: z.boolean().optional(),
-    creditLimit: moneyLikeSchema,
+    creditLimit: moneyLikeSchema.optional(),
     cardColor: hexColorSchema,
+    creditCardPaymentAccountId: creditCardPaymentAccountSchema,
     statementClosingDay: dayOfMonthSchema,
     statementDueDay: dayOfMonthSchema
   })

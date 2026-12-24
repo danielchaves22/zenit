@@ -71,6 +71,7 @@ interface PurchaseInstallment {
 
 interface CreditCardPurchaseListItem {
   groupKey: string;
+  isIndividualInstallment?: boolean;
   purchaseGroupId: string | null;
   representativeTransactionId: number;
   description: string;
@@ -212,7 +213,7 @@ function getLastInvoiceReferenceLabel(purchase: CreditCardPurchaseListItem) {
 }
 
 function isInstallmentPurchase(purchase: CreditCardPurchaseListItem) {
-  return purchase.installmentCount >= MIN_INSTALLMENT_COUNT;
+  return purchase.isIndividualInstallment || purchase.installmentCount >= MIN_INSTALLMENT_COUNT;
 }
 
 function CreditCardPurchasesPageInner() {
@@ -555,7 +556,9 @@ function CreditCardPurchasesPageInner() {
   }
 
   function handleDeletePurchase(purchase: CreditCardPurchaseListItem) {
-    const scopeLabel = purchase.purchaseGroupId ? 'a compra inteira' : 'a compra';
+    const scopeLabel = purchase.isIndividualInstallment
+      ? 'a parcela importada'
+      : purchase.purchaseGroupId ? 'a compra inteira' : 'a compra';
 
     confirmation.confirm(
       {
@@ -847,6 +850,7 @@ function CreditCardPurchasesPageInner() {
                           {group.purchases.map((purchase) => {
                             const isPurchaseExpanded = expandedPurchaseKeys.includes(purchase.groupKey);
                             const isDeletingPurchase = deletingPurchaseKey === purchase.groupKey;
+                            const individual = purchase.isIndividualInstallment ? purchase.installments[0] : null;
 
                             return (
                               <React.Fragment key={purchase.groupKey}>
@@ -886,20 +890,22 @@ function CreditCardPurchasesPageInner() {
                                       className="mt-1 text-xs"
                                       style={{ color: cardTheme.tertiaryTextColor }}
                                     >
-                                      {purchase.installmentCount} parcela{purchase.installmentCount === 1 ? '' : 's'}
+                                      {individual
+                                        ? `Parcela ${individual.installmentNumber}/${individual.totalInstallments} · Open Finance`
+                                        : `${purchase.installmentCount} parcelas`}
                                     </div>
                                   </td>
                                   <td
                                     className="px-4 py-4 text-right font-semibold"
                                     style={{ color: cardTheme.primaryTextColor }}
                                   >
-                                    {formatCurrency(purchase.totalAmount)}
+                                    {individual ? '—' : formatCurrency(purchase.totalAmount)}
                                   </td>
                                   <td className="px-4 py-4">
                                     {formatCalendarDate(purchase.purchaseDate)}
                                   </td>
                                   <td className="px-4 py-4">
-                                    {purchase.installmentCount}x
+                                    {individual?.totalInstallments ?? purchase.installmentCount}x
                                   </td>
                                   <td
                                     className="px-4 py-4 text-right font-medium"
@@ -908,10 +914,10 @@ function CreditCardPurchasesPageInner() {
                                     {formatCurrency(purchase.installmentAmount)}
                                   </td>
                                   <td className="px-4 py-4">
-                                    {getLastInvoiceReferenceLabel(purchase)}
+                                    {individual ? '—' : getLastInvoiceReferenceLabel(purchase)}
                                   </td>
                                   <td className="px-4 py-4">
-                                    {getRemainingInstallmentsLabel(purchase)}
+                                    {individual ? '—' : getRemainingInstallmentsLabel(purchase)}
                                   </td>
                                   <td className="px-4 py-4">
                                     {purchase.category ? (
@@ -972,7 +978,7 @@ function CreditCardPurchasesPageInner() {
                                             color: cardTheme.secondaryTextColor
                                           }}
                                         >
-                                          Total:{' '}
+                                          {individual ? 'Valor importado' : 'Total'}:{' '}
                                           <span
                                             className="font-medium"
                                             style={{ color: cardTheme.primaryTextColor }}

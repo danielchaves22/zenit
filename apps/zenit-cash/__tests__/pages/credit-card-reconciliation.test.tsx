@@ -670,6 +670,9 @@ describe('CreditCardReconciliationPage comparison views', () => {
     Element.prototype.scrollIntoView = scrollIntoViewMock
 
     vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/financial/open-finance/links') {
+        return Promise.resolve({ data: { enabled: false, links: [] } })
+      }
       if (url === '/financial/credit-cards') {
         return Promise.resolve({ data: [card] })
       }
@@ -710,6 +713,123 @@ describe('CreditCardReconciliationPage comparison views', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  describe('Open Finance', () => {
+    const billsUrl = '/financial/open-finance/accounts/1/bills'
+    const bills = {
+      bankName: 'Nubank', maskedNumber: '•••• 1234',
+      bills: [{ key: 'f'.repeat(64), dueDate: '2026-09-18', totalAmount: '365.20' }],
+      unassigned: [{ date: '2026-09-20', amount: '45.20', description: 'Compra sem identificação de fatura', status: 'PENDING' }]
+    }
+    const bankItem = {
+      ...previewItems[0], reason: 'EXACT', status: 'SIMILAR', operationalMatchState: 'UNCONFIRMED',
+      openFinance: { merchant: 'Mercado', descriptionRaw: 'MERCADO LOJA 2', category: 'Compras de mercado' }
+    }
+    const sourcePreview = {
+      ...preview,
+      statement: { ...preview.statement, sourceType: 'OPEN_FINANCE', fileName: null, totalAmount: '365.20', openFinance: { billKey: bills.bills[0].key } },
+      items: [bankItem, { ...previewItems[5], totalInstallments: 3, installmentNumber: 2, openFinance: {} }]
+    }
+
+    function setup({ linked = true, unsupported = false, crossMonth = false, empty = false, paid = false } = {}) {
+      const fallback = vi.mocked(api.get).getMockImplementation()!
+      vi.mocked(api.get).mockImplementation((url: string) => {
+        if (url === '/financial/open-finance/links') {
+          const link = { accountId: 1, bankName: bills.bankName, maskedNumber: bills.maskedNumber, active: true, type: 'CREDIT_CARD' }
+          return Promise.resolve({ data: { enabled: true, links: linked ? [link] : [] } })
+        }
+        if (url === billsUrl) return Promise.resolve({ data: empty ? { ...bills, bills: [] } : bills })
+        if (url === '/financial/credit-cards' && unsupported) {
+          return Promise.resolve({ data: [{ id: 1, name: 'Cartão de outro emissor', statementClosingDay: 28, statementDueDay: 8 }] })
+        }
+        if (crossMonth && url === '/financial/credit-cards/1/invoices') {
+          return Promise.resolve({ data: paid ? [{ ...previousInvoice, status: 'PAID', dueDate: invoice.dueDate }] : [] })
+        }
+        if (crossMonth && url.includes('/reconciliation/sessions/')) {
+          return Promise.resolve({ data: { session: null, preview: null, progress: null, events: [] } })
+        }
+        return fallback(url)
+      })
+      vi.mocked(api.post).mockResolvedValue({ data: buildWorkspace({ sourcePreview }) })
+      const user = userEvent.setup()
+      render(<CreditCardReconciliationPage />)
+      return user
+    }
+
+    it('vincula pelo cadastro e mantém a opção de arquivo sem consultar o banco', async () => {
+      setup({ linked: false })
+      expect(await screen.findByRole('link', { name: 'Vincular cartão' })).toHaveAttribute('href', '/financial/credit-cards/1')
+      expect(screen.getByText('Escolher arquivo')).toBeInTheDocument()
+      expect(vi.mocked(api.get).mock.calls.some(([url]) => url === billsUrl)).toBe(false)
+    })
+
+    it('consulta manualmente, separa compras sem fatura e envia apenas a chave selecionada', async () => {
+      const user = setup()
+      const load = await screen.findByRole('button', { name: 'Consultar Open Finance' })
+      expect(vi.mocked(api.get).mock.calls.some(([url]) => url === billsUrl)).toBe(false)
+      await user.click(load)
+      await user.click(await screen.findByText('Sem fatura identificada (1)'))
+      expect(screen.getByText('Compra sem identificação de fatura')).toBeVisible()
+      expect(within(screen.getByRole('list', { name: 'Lançamentos sem fatura' })).queryByRole('button')).not.toBeInTheDocument()
+      const analyze = screen.getByRole('button', { name: 'Analisar fatura' })
+      expect(analyze).toBeDisabled()
+      await user.selectOptions(screen.getByRole('combobox', { name: 'Fatura no Open Finance' }), bills.bills[0].key)
+      expect(api.post).not.toHaveBeenCalled()
+      await user.click(analyze)
+      expect(api.post).toHaveBeenCalledExactlyOnceWith('/financial/credit-cards/1/reconciliation/sessions', {
+        sourceType: 'OPEN_FINANCE', billKey: bills.bills[0].key, targetReferenceYear: 2026, targetReferenceMonth: 9
+      })
+      const summary = within(await screen.findByRole('region', { name: 'Resumo da fatura em conciliação' }))
+      expect(summary.getByText(/365,20/)).toBeVisible()
+      expect(summary.getByText(/15,50/)).toBeVisible()
+      expect(screen.getByText('A importação cria apenas a parcela desta fatura.')).toBeVisible()
+      const market = within(screen.getByText('Mercado no arquivo').closest('section')!)
+      expect(market.getByText('Original do banco · MERCADO LOJA 2')).toBeVisible()
+      expect(market.getByText('Categoria do banco · Compras de mercado')).toBeVisible()
+      expect(market.getByRole('checkbox')).toBeDisabled()
+      expect(market.queryByRole('button', { name: 'Importar este item' })).not.toBeInTheDocument()
+      await user.selectOptions(market.getByRole('combobox', { name: 'Selecionar contraparte na fatura do Zenit' }), 'transaction:501')
+      expect(api.post).toHaveBeenCalledTimes(1)
+      await user.click(market.getByRole('button', { name: 'Confirmar correspondencia existente' }))
+      expect(api.post).toHaveBeenLastCalledWith('/financial/credit-cards/1/reconciliation/sessions/301/items/bank-market/decision',
+        { expectedRevision: 1, decision: 'CONFIRM_EXISTING', transactionIds: [501] })
+      await user.click(screen.getByRole('button', { name: 'Resumo da conferência de valores' }))
+      expect(screen.getByText('Total comparável do Open Finance')).toBeVisible()
+      expect(screen.queryByRole('button', { name: /Solicitar parecer da IA/ })).not.toBeInTheDocument()
+    })
+
+    it('aceita emissor sem arquivo e usa a referência por fechamento quando o vencimento é no mês seguinte', async () => {
+      const user = setup({ unsupported: true, crossMonth: true })
+      await user.click(await screen.findByRole('button', { name: 'Consultar Open Finance' }))
+      expect(screen.queryByText('Escolher arquivo')).not.toBeInTheDocument()
+      await user.selectOptions(await screen.findByRole('combobox', { name: 'Fatura no Open Finance' }), bills.bills[0].key)
+      expect(screen.getByRole('combobox', { name: 'Fatura no Cash' })).toHaveValue('2026-08')
+      const analyze = screen.getByRole('button', { name: 'Analisar fatura' })
+      await waitFor(() => expect(analyze).toBeEnabled())
+      await user.click(analyze)
+      expect(api.post).toHaveBeenCalledWith('/financial/credit-cards/1/reconciliation/sessions', {
+        sourceType: 'OPEN_FINANCE', billKey: bills.bills[0].key, targetReferenceYear: 2026, targetReferenceMonth: 8
+      })
+    })
+
+    it('não substitui uma fatura por lançamentos avulsos quando não há faturas', async () => {
+      const user = setup({ empty: true })
+      await user.click(await screen.findByRole('button', { name: 'Consultar Open Finance' }))
+      expect(await screen.findByText(/ainda não informou faturas/)).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Analisar fatura' })).toBeDisabled()
+      await user.click(screen.getByRole('button', { name: 'Usar arquivo' }))
+      expect(screen.getByText('Escolher arquivo')).toBeVisible()
+      expect(api.post).not.toHaveBeenCalled()
+    })
+
+    it('bloqueia a referência já paga mesmo quando o vencimento pertence ao mês seguinte', async () => {
+      const user = setup({ unsupported: true, crossMonth: true, paid: true })
+      await user.click(await screen.findByRole('button', { name: 'Consultar Open Finance' }))
+      expect(await screen.findByRole('option', { name: /18\/09\/2026/ })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Analisar fatura' })).toBeDisabled()
+      expect(api.post).not.toHaveBeenCalled()
+    })
   })
 
   it.each([
@@ -1799,7 +1919,7 @@ describe('CreditCardReconciliationPage comparison views', () => {
     expect(within(summary).getByText('09/2026')).toBeInTheDocument()
     expect(within(summary).getByText('R$ 364,70')).toBeInTheDocument()
     expect(screen.queryByText('Escolher arquivo')).not.toBeInTheDocument()
-    expect(screen.queryByText('Fatura-alvo da conciliacao')).not.toBeInTheDocument()
+    expect(screen.queryByRole('combobox', { name: 'Fatura no Cash' })).not.toBeInTheDocument()
     expect(screen.queryByText('Correspondencias encontradas')).not.toBeInTheDocument()
     expect(screen.queryByText(/similar\(es\)/)).not.toBeInTheDocument()
     expect(api.post).not.toHaveBeenCalled()

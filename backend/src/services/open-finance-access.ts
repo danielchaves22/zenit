@@ -87,18 +87,23 @@ async function accountScope(
   return { companyId, userAccess: { some: { userId, companyId } } };
 }
 
-async function cashAccount(context: BankContext, db: Prisma.TransactionClient = prisma, allowInactive = false) {
+async function cashAccount(
+  context: BankContext, db: Prisma.TransactionClient = prisma, purpose: 'BANK' | 'CARD' | 'LINK' | 'UNLINK' = 'BANK'
+) {
   const scope = await accountScope(context, db);
   const account = await db.financialAccount.findFirst({
     where: { ...scope, id: context.accountId },
     include: { bank: true }
   });
   if (!account) throw new OpenFinanceError('Acesso negado à conta do Cash.', 403);
-  if (
-    !allowInactive &&
-    (!account.isActive || !['CHECKING', 'SAVINGS'].includes(account.type) || account.purpose !== 'GENERAL')
-  ) {
-    throw new OpenFinanceError('Escolha uma conta corrente ou poupança ativa.');
+  if (purpose !== 'UNLINK') {
+    const card = purpose === 'CARD' || (purpose === 'LINK' && account.type === 'CREDIT_CARD');
+    const compatible = card ? account.type === 'CREDIT_CARD' : ['CHECKING', 'SAVINGS'].includes(account.type);
+    if (!account.isActive || !compatible || account.purpose !== 'GENERAL') {
+      throw new OpenFinanceError(card
+        ? 'Escolha um cartão de crédito ativo.'
+        : 'Escolha uma conta corrente ou poupança ativa.');
+    }
   }
   return account;
 }
@@ -121,7 +126,7 @@ export async function listLinks(owner: Owner) {
     enabled: true,
     connections: connections.map(publicConnection),
     links: links.map((link) =>
-      publicLink(link, link.connection.id, signature(link.account) === link.accountSignature)
+      publicLink(link, link.connection.id, link.account, signature(link.account) === link.accountSignature)
     )
   };
 }
@@ -140,11 +145,12 @@ export async function registerConnection(owner: Owner, itemId: string) {
   const where = { userId_companyId_itemId: scope };
   const existing = await prisma.cashOpenFinanceConnection.findUnique({ where, select: connectionSelect });
   if (existing) return publicConnection(existing);
-  const accounts = await client.listAccounts();
+  const accounts = await client.listAccounts('ALL');
   if (!accounts.length || accounts.some((a) => a.itemId !== itemId || a.currency !== 'BRL')) {
-    throw new OpenFinanceError('Confira o itemId. A conexão deve oferecer uma conta corrente ou poupança em reais.');
+    throw new OpenFinanceError('Confira o itemId. A conexão deve oferecer conta corrente, poupança ou cartão em reais.');
   }
-  const bankName = [...new Set(accounts.map((a) => a.bankName))].join(' / ');
+  const knownBanks = accounts.filter(remoteBank);
+  const bankName = [...new Set((knownBanks.length ? knownBanks : accounts).map((a) => a.bankName))].join(' / ');
   return prisma.$transaction(async (db) => {
     await accountScope(owner, db);
     return publicConnection(
@@ -172,13 +178,15 @@ export async function removeConnection(owner: Owner, connectionId: number) {
   return { ok: true };
 }
 
-function publicLink(link: CashOpenFinanceLink, connectionId: number, allowed = true) {
+function publicLink(link: CashOpenFinanceLink, connectionId: number, account: Account, allowed = true) {
+  const card = account.type === 'CREDIT_CARD';
   return {
+    ...(card ? { type: 'CREDIT_CARD', active: allowed && account.isActive } : {}),
     accountId: link.accountId,
     connectionId,
     bankName: link.bankName,
     maskedNumber: link.maskedNumber,
-    balance: allowed ? link.lastBalance : null
+    balance: allowed && !card ? link.lastBalance : null
   };
 }
 
@@ -194,8 +202,11 @@ export async function activeLink(context: BankContext, account: Account, db: Pri
   });
 }
 
-export async function requireLink(context: BankContext, db: Prisma.TransactionClient = prisma, expectedId?: number) {
-  const account = await cashAccount(context, db);
+async function requireProductLink(
+  context: BankContext, db: Prisma.TransactionClient, product: 'BANK' | 'CARD', expectedId?: number
+) {
+  requireCredentials(context);
+  const account = await cashAccount(context, db, product);
   const link = await activeLink(context, account, db);
   if (!link || (expectedId !== undefined && link.id !== expectedId)) {
     throw new OpenFinanceError(
@@ -206,20 +217,29 @@ export async function requireLink(context: BankContext, db: Prisma.TransactionCl
   return { account, link };
 }
 
-async function availableAccounts(context: BankContext) {
-  requireCredentials(context);
-  const local = await cashAccount(context);
+export function requireLink(context: BankContext, db: Prisma.TransactionClient = prisma, expectedId?: number) {
+  return requireProductLink(context, db, 'BANK', expectedId);
+}
+
+export function requireCardLink(context: BankContext, db: Prisma.TransactionClient = prisma, expectedId?: number) {
+  return requireProductLink(context, db, 'CARD', expectedId);
+}
+
+async function availableAccounts(context: Owner, type: Account['type'], connectionId?: number) {
   const connections = await prisma.cashOpenFinanceConnection.findMany({
-    where: connectionOwner(context),
+    where: { ...connectionOwner(context), id: connectionId },
     select: { id: true, itemId: true, bankName: true },
     orderBy: { id: 'asc' }
   });
+  if (connectionId && !connections.length) throw new OpenFinanceError('Conexão não encontrada neste espaço.', 404);
   const accounts: Array<PluggyAccount & { connectionId: number }> = [];
   const unavailable: string[] = [];
   // Keep a failed/expired bank isolated and cap concurrent requests to the provider.
   for (let start = 0; start < connections.length; start += 3) {
     const batch = connections.slice(start, start + 3);
-    const results = await Promise.allSettled(batch.map((c) => personalClient(context, c.itemId).listAccounts()));
+    const results = await Promise.allSettled(batch.map((c) =>
+      personalClient(context, c.itemId).listAccounts(type === 'CREDIT_CARD' ? 'CREDIT' : 'BANK')
+    ));
     for (const [i, result] of results.entries()) {
       const connection = batch[i];
       if (result.status === 'rejected') {
@@ -232,7 +252,12 @@ async function availableAccounts(context: BankContext) {
         throw new OpenFinanceError('A conta retornada não pertence à conexão solicitada.');
       }
       for (const a of result.value) {
-        if (a.type === local.type && a.currency === 'BRL') accounts.push({ ...a, connectionId: connection.id });
+        if (a.type !== type || a.currency !== 'BRL') continue;
+        // A proxy connector can report only "MeuPluggy" on the credit account.
+        // A registered institution is then more useful than the proxy name.
+        const bankName = type === 'CREDIT_CARD' && !remoteBank(a) && codeOf(connection.bankName)
+          ? connection.bankName : a.bankName;
+        accounts.push({ ...a, bankName, connectionId: connection.id });
       }
     }
   }
@@ -240,7 +265,19 @@ async function availableAccounts(context: BankContext) {
 }
 
 export async function options(context: BankContext) {
-  const { accounts, unavailable } = await availableAccounts(context);
+  requireCredentials(context);
+  const local = await cashAccount(context);
+  return publicOptions(context, local.type);
+}
+
+export async function cardOptions(owner: Owner, connectionId: number) {
+  requireCredentials(owner);
+  await accountScope(owner, prisma);
+  return publicOptions(owner, 'CREDIT_CARD', connectionId);
+}
+
+async function publicOptions(context: Owner, type: Account['type'], connectionId?: number) {
+  const { accounts, unavailable } = await availableAccounts(context, type, connectionId);
   const linked = await prisma.cashOpenFinanceLink.findMany({
     where: {
       ...ownerWhere(context),
@@ -251,9 +288,10 @@ export async function options(context: BankContext) {
   return {
     ...(unavailable.length ? { unavailable } : {}),
     accounts: accounts.map((a) => ({
+      ...(type === 'CREDIT_CARD' ? { connectionId: a.connectionId } : {}),
       key: remoteKey(a, a.connectionId),
       bankName: a.bankName,
-      name: a.name,
+      name: type === 'CREDIT_CARD' ? a.name.replace(/\d(?:[ -]?\d){7,}/g, '••••') : a.name,
       maskedNumber: mask(a.number),
       type: a.type,
       linked: linked.some((l) => l.remoteAccountId === a.id)
@@ -261,52 +299,51 @@ export async function options(context: BankContext) {
   };
 }
 
-export async function linkAccount(context: BankContext, key: string) {
-  const { accounts } = await availableAccounts(context);
+function cardNumberMatches(local: string | null, remote: string | null) {
+  const ending = (number: string | null) => number?.replace(/\D/g, '').match(/\d{4}$/)?.[0];
+  const left = ending(local), right = ending(remote);
+  return !left || !right || left === right;
+}
+
+export async function linkAccount(context: BankContext, key: string, connectionId?: number) {
+  requireCredentials(context);
+  const selected = await cashAccount(context, prisma, 'LINK');
+  const { accounts } = await availableAccounts(context, selected.type, connectionId);
   const remote = accounts.find((a) => remoteKey(a, a.connectionId) === key);
   if (!remote) throw new OpenFinanceError('Conta indisponível no Passport. Consulte a lista novamente.');
   const { accountId, userId, companyId } = context;
   return prisma.$transaction(
     async (db) => {
       await lockCashAccount(db, context);
-      const local = await cashAccount(context, db);
+      const local = await cashAccount(context, db, 'LINK');
       const connection = await db.cashOpenFinanceConnection.findFirst({
         where: { userId, companyId, id: remote.connectionId, itemId: remote.itemId },
         select: { id: true }
       });
       if (!connection) throw new OpenFinanceError('Conexão alterada. Consulte novamente.', 409);
       const bankCode = remoteBank(remote);
-      const localCode = codeOf(local.bankCode) || codeOf(local.bank?.code || null);
+      const card = local.type === 'CREDIT_CARD';
+      const localCode = codeOf(local.bankCode) || codeOf(local.bank?.code || null) ||
+        (card ? codeOf(local.bank?.name || local.bankName) : null);
+      const sameNumber = card ? cardNumberMatches : numberMatches;
       if (
         remote.type !== local.type ||
         remote.currency !== 'BRL' ||
         (localCode && bankCode && localCode !== bankCode) ||
-        !numberMatches(local.accountNumber, remote.number)
+        !sameNumber(local.accountNumber, remote.number)
       ) {
-        throw new OpenFinanceError('O banco, número ou tipo da conta diverge do cadastro no Cash.');
+        throw new OpenFinanceError(card
+          ? 'O emissor ou final do cartão diverge do cadastro no Cash.'
+          : 'O banco, número ou tipo da conta diverge do cadastro no Cash.');
       }
-      const last = await db.bankStatementImport.findFirst({
-        where: { accountId, format: { not: 'API' } },
-        select: { bank: true }
-      });
-      const api = await db.bankStatementImport.findFirst({
-        where: { accountId, format: 'API' },
-        select: { metadata: true }
-      });
-      if (api && (api.metadata as Prisma.JsonObject)?.accountKey !== hash(remote.id)) {
-        throw new OpenFinanceError(
-          'Já há extratos de outra conta do Passport neste cadastro. Confira o vínculo anterior.'
-        );
-      }
-      const numbered = await db.bankStatementImport.findFirst({
-        where: { accountId, bankAccount: { not: null } },
-        select: { bankAccount: true }
-      });
-      if (
-        (last && last.bank !== bankSource(bankCode)) ||
-        !numberMatches(numbered?.bankAccount || null, remote.number)
-      ) {
-        throw new OpenFinanceError('A conta selecionada diverge dos extratos já importados.');
+      if (card) {
+        const other = await db.creditCardReconciliationSession.findFirst({
+          where: { accountId, openFinanceAccountKey: { not: hash(remote.id) } },
+          select: { id: true }
+        });
+        if (other) throw new OpenFinanceError('Há faturas de outro cartão do Open Finance neste cadastro.', 409);
+      } else {
+        await checkBankHistory(db, accountId, remote, bankCode);
       }
       return publicLink(
         await db.cashOpenFinanceLink.create({
@@ -322,11 +359,35 @@ export async function linkAccount(context: BankContext, key: string) {
             accountSignature: signature(local)
           }
         }),
-        connection.id
+        connection.id,
+        local
       );
     },
     { isolationLevel: 'Serializable' }
   );
+}
+
+async function checkBankHistory(
+  db: Prisma.TransactionClient, accountId: number, remote: PluggyAccount, bankCode: string | null
+) {
+  const last = await db.bankStatementImport.findFirst({
+    where: { accountId, format: { not: 'API' } },
+    select: { bank: true }
+  });
+  const api = await db.bankStatementImport.findFirst({
+    where: { accountId, format: 'API' },
+    select: { metadata: true }
+  });
+  if (api && (api.metadata as Prisma.JsonObject)?.accountKey !== hash(remote.id)) {
+    throw new OpenFinanceError('Já há extratos de outra conta do Passport neste cadastro. Confira o vínculo anterior.');
+  }
+  const numbered = await db.bankStatementImport.findFirst({
+    where: { accountId, bankAccount: { not: null } },
+    select: { bankAccount: true }
+  });
+  if ((last && last.bank !== bankSource(bankCode)) || !numberMatches(numbered?.bankAccount || null, remote.number)) {
+    throw new OpenFinanceError('A conta selecionada diverge dos extratos já importados.');
+  }
 }
 
 export async function lockCashAccount(db: Prisma.TransactionClient, context: BankContext) {
@@ -334,9 +395,13 @@ export async function lockCashAccount(db: Prisma.TransactionClient, context: Ban
 }
 
 export async function unlink(context: BankContext) {
-  if (!credentials(context)) throw new OpenFinanceError('Acesso indisponível.', 403);
-  await cashAccount(context, prisma, true);
-  await prisma.cashOpenFinanceLink.deleteMany({ where: { ...ownerWhere(context), accountId: context.accountId } });
+  requireCredentials(context);
+  await prisma.$transaction(async db => {
+    await cashAccount(context, db, 'UNLINK');
+    // Serialize unlink with the final link check in bank/card reconciliation.
+    await lockCashAccount(db, context);
+    await db.cashOpenFinanceLink.deleteMany({ where: { ...ownerWhere(context), accountId: context.accountId } });
+  });
   return { ok: true };
 }
 

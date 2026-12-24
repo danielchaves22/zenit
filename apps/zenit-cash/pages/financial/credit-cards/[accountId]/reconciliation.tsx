@@ -17,6 +17,11 @@ import {
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import CategorySelect, { type CategoryOption } from '@/components/financial/CategorySelect';
 import {
+  CreditCardOpenFinanceSource,
+  type OpenFinanceBill,
+  type OpenFinanceBills
+} from '@/components/financial/CreditCardOpenFinanceSource';
+import {
   CreditCardCreditModal,
   type CreditCardCreditKind,
   type CreditCardCreditPayload
@@ -32,6 +37,7 @@ import { Card } from '@/components/ui/Card';
 import { ConfirmationModal } from '@/components/ui/ConfirmationModal';
 import { useToast } from '@/components/ui/ToastContext';
 import { useConfirmation } from '@/hooks/useConfirmation';
+import { useCreditCardOpenFinance } from '@/hooks/useCreditCardOpenFinance';
 import api from '@/lib/api';
 import { buildCreditCardReconciliationCsv } from '@/utils/creditCardCsv';
 import {
@@ -41,8 +47,9 @@ import {
 } from '@/utils/banks';
 import { downloadCsvFile } from '@/utils/csv';
 import { getInvoiceDisplayStatus, getInvoiceDisplayStatusLabel } from '@/utils/creditCards';
-import { formatCalendarDate } from '@/utils/financialStatus';
+import { formatCalendarDate, getCalendarDateValue } from '@/utils/financialStatus';
 
+type StatementSourceType = CreditCardReconciliationSourceType | 'OPEN_FINANCE';
 type ReconciliationItemStatus = 'OK' | 'SIMILAR' | 'PENDING' | 'NOT_IMPORTABLE';
 type ReconciliationReason =
   | 'EXACT'
@@ -231,6 +238,11 @@ interface ReconciliationPreviewItem {
   installmentNumber: number | null;
   totalInstallments: number | null;
   sourceDescription: string;
+  openFinance?: {
+    category: string | null;
+    merchant: string | null;
+    descriptionRaw: string | null;
+  };
   sourceSection: string;
   cardSuffix: string | null;
   canImport: boolean;
@@ -280,7 +292,8 @@ interface ReconciliationPreviewItem {
 
 interface ReconciliationPreview {
   statement: {
-    sourceType: CreditCardReconciliationSourceType;
+    sourceType: StatementSourceType;
+    openFinance?: { billKey: string };
     fileName: string | null;
     dueDate: string;
     totalAmount: string;
@@ -345,7 +358,7 @@ interface ReconciliationSession {
   accountId: number;
   referenceYear: number;
   referenceMonth: number;
-  sourceType: CreditCardReconciliationSourceType;
+  sourceType: StatementSourceType;
   fileName: string;
   fileHash: string;
   parserVersion?: number | null;
@@ -407,64 +420,45 @@ interface ReconciliationCommitSelection {
 const RECONCILIATION_SOURCE_CONFIG: Record<
   CreditCardReconciliationSourceType,
   {
-    fileLabel: string;
     sourceLabel: string;
     selectLabel: string;
     helperText: string;
     accept: string;
     invalidFileMessage: string;
     analyzeFileMessage: string;
-    unsupportedTitle: string;
-    unsupportedDescription: string;
   }
 > = {
   CAIXA_PDF: {
-    fileLabel: 'Arquivo da Caixa',
     sourceLabel: 'Arquivo Caixa',
     selectLabel: 'Selecionar arquivo da Caixa',
     helperText: 'Aceita o PDF da fatura fechada da Caixa ou um TXT copiado da fatura aberta.',
     accept: '.pdf,.txt',
     invalidFileMessage: 'Selecione um arquivo PDF ou TXT da fatura da Caixa',
     analyzeFileMessage: 'Selecione o arquivo da Caixa antes de analisar',
-    unsupportedTitle: 'Conciliacao disponivel apenas para cartoes Caixa, Bradesco e Nubank',
-    unsupportedDescription:
-      'No momento a conciliacao aceita PDF ou TXT da Caixa, CSV do Bradesco e CSV ou OFX do Nubank.'
   },
   BRADESCO_CSV: {
-    fileLabel: 'CSV do Bradesco',
     sourceLabel: 'CSV Bradesco',
     selectLabel: 'Selecionar CSV do Bradesco',
     helperText: 'Somente o layout atual de exportacao CSV do Bradesco e suportado neste momento.',
     accept: '.csv',
     invalidFileMessage: 'Selecione um arquivo CSV da fatura do Bradesco',
     analyzeFileMessage: 'Selecione o CSV da fatura do Bradesco antes de analisar',
-    unsupportedTitle: 'Conciliacao disponivel apenas para cartoes Caixa, Bradesco e Nubank',
-    unsupportedDescription:
-      'No momento a conciliacao aceita PDF ou TXT da Caixa, CSV do Bradesco e CSV ou OFX do Nubank.'
   },
   NUBANK_CSV: {
-    fileLabel: 'CSV ou OFX do Nubank',
     sourceLabel: 'CSV Nubank',
     selectLabel: 'Selecionar CSV ou OFX do Nubank',
     helperText: 'Importe a fatura do cartão em CSV ou OFX. Extratos da conta têm uma conciliação própria em Contas.',
     accept: '.csv,.ofx',
     invalidFileMessage: 'Selecione um arquivo CSV ou OFX da fatura do Nubank',
     analyzeFileMessage: 'Selecione o CSV ou OFX da fatura do Nubank antes de analisar',
-    unsupportedTitle: 'Conciliacao disponivel apenas para cartoes Caixa, Bradesco e Nubank',
-    unsupportedDescription:
-      'No momento a conciliacao aceita PDF ou TXT da Caixa, CSV do Bradesco e CSV ou OFX do Nubank.'
   },
   NUBANK_OFX: {
-    fileLabel: 'CSV ou OFX do Nubank',
     sourceLabel: 'OFX Nubank',
     selectLabel: 'Selecionar CSV ou OFX do Nubank',
     helperText: 'Importe a fatura do cartão em CSV ou OFX. Extratos da conta têm uma conciliação própria em Contas.',
     accept: '.csv,.ofx',
     invalidFileMessage: 'Selecione um arquivo CSV ou OFX da fatura do Nubank',
     analyzeFileMessage: 'Selecione o CSV ou OFX da fatura do Nubank antes de analisar',
-    unsupportedTitle: 'Conciliacao disponivel apenas para cartoes Caixa, Bradesco e Nubank',
-    unsupportedDescription:
-      'No momento a conciliacao aceita PDF ou TXT da Caixa, CSV do Bradesco e CSV ou OFX do Nubank.'
   }
 };
 
@@ -507,6 +501,17 @@ function getValueDifferenceLabel(comparison: ReconciliationValueComparison) {
   }`;
 }
 
+function getIssuerComparison(preview: ReconciliationPreview | null) {
+  if (preview?.statement.sourceType !== 'OPEN_FINANCE' || !preview.valueComparison) return null;
+  const { file, zenit } = preview.valueComparison;
+  const cents = (value: string) => Math.round(Number(value) * 100);
+  const issuer = cents(preview.statement.totalAmount);
+  return {
+    difference: Math.abs(cents(zenit.totalAmount) - issuer) / 100,
+    differsFromRows: issuer !== cents(file.comparableAmount)
+  };
+}
+
 function getStatusLabel(status: ReconciliationItemStatus) {
   if (status === 'OK') return 'OK';
   if (status === 'SIMILAR') return 'Similar';
@@ -515,6 +520,9 @@ function getStatusLabel(status: ReconciliationItemStatus) {
 }
 
 function getItemStatusLabel(item: ReconciliationPreviewItem) {
+  if (isOpenFinanceExactMatch(item) && getItemResolution(item) === 'PENDING') {
+    return 'A confirmar';
+  }
   if (item.canImportAsCredit && getItemResolution(item) === 'PENDING') {
     return 'Crédito não lançado';
   }
@@ -630,6 +638,7 @@ function getReasonLabel(item: ReconciliationPreviewItem) {
 
   switch (item.reason) {
     case 'EXACT':
+      if (isOpenFinanceExactMatch(item)) return 'Lançamento já encontrado. Confira e confirme a correspondência no Cash.';
       return hasProjectedFixedMatch
         ? 'Fixa projetada equivalente ja encontrada para esta fatura.'
         : 'Lancamento ja encontrado.';
@@ -784,9 +793,20 @@ function shiftInvoiceReferenceMonth(
   );
 }
 
+function referenceForBill(card: CreditCardAccount | null, bill: OpenFinanceBill) {
+  if (!card?.statementClosingDay || !card.statementDueDay) return null;
+  const [year, month] = bill.dueDate.split('-').map(Number);
+  // An early due day belongs to the month after the closing date.
+  return shiftInvoiceReferenceMonth(
+    year, month, card.statementDueDay <= card.statementClosingDay ? -1 : 0,
+    card.statementClosingDay, card.statementDueDay
+  );
+}
+
 function buildTargetInvoiceOptions(
   card: CreditCardAccount | null,
-  invoices: ReconciliationInvoiceListItem[]
+  invoices: ReconciliationInvoiceListItem[],
+  bills: OpenFinanceBill[] = []
 ): TargetInvoiceOption[] {
   const optionsByKey = new Map<string, TargetInvoiceOption>();
   const existingInvoicesByKey = new Map(
@@ -858,6 +878,17 @@ function buildTargetInvoiceOptions(
       isProjected: Boolean(previousInvoice?.isProjected),
       source: 'PREVIOUS_RECOMMENDED'
     });
+
+    for (const bill of bills) {
+      const reference = referenceForBill(card, bill);
+      if (!reference) continue;
+      const key = buildInvoiceReferenceKey(reference.referenceYear, reference.referenceMonth);
+      if (existingInvoicesByKey.has(key)) continue;
+      addOption({
+        ...reference, key, invoiceId: null, projectionKey: null,
+        status: 'CLOSED', isProjected: true, source: 'INVOICE_HISTORY'
+      });
+    }
   }
 
   invoices.forEach((invoice) => {
@@ -913,9 +944,14 @@ function getTargetInvoiceOptionLabel(option: TargetInvoiceOption) {
   return `${prefix} • ${formatReference(option.referenceMonth, option.referenceYear)} • ${statusLabel} • vence ${formatCalendarDate(option.dueDate)} • ${projectionLabel}`;
 }
 
+function isOpenFinanceExactMatch(item: ReconciliationPreviewItem) {
+  return Boolean(item.openFinance && item.reason === 'EXACT' && item.matchedTransactions.length);
+}
+
 function isManuallyImportable(item: ReconciliationPreviewItem) {
   return (
     item.canImport &&
+    !isOpenFinanceExactMatch(item) &&
     item.status !== 'OK' &&
     (!item.progress || item.progress.resolution === 'PENDING')
   );
@@ -982,6 +1018,23 @@ function HistoricalMatchLabel() {
   return (
     <span className="rounded-full border border-accent/40 bg-accent/10 px-2 py-0.5 text-xs font-medium text-accent">
       Sugerido por faturas anteriores
+    </span>
+  );
+}
+
+function CardBankMetadata({ item }: { item: ReconciliationPreviewItem }) {
+  if (!item.openFinance) return null;
+  const { category, merchant, descriptionRaw } = item.openFinance;
+  return (
+    <span className="mt-1 block break-words text-xs text-text-muted">
+      {descriptionRaw && descriptionRaw !== item.sourceDescription && (
+        <span className="block">Original do banco · {descriptionRaw}</span>
+      )}
+      {merchant && merchant !== item.sourceDescription && <span className="block">{merchant}</span>}
+      {category && <span className="block">Categoria do banco · {category}</span>}
+      {item.totalInstallments && item.totalInstallments > 1 && isManuallyImportable(item) && (
+        <span className="block">A importação cria apenas a parcela desta fatura.</span>
+      )}
     </span>
   );
 }
@@ -1460,6 +1513,7 @@ function CreditCardReconciliationValueSummary({
   onRequestAnalysis: () => void;
 }) {
   const comparison = preview.valueComparison;
+  const isOpenFinance = preview.statement.sourceType === 'OPEN_FINANCE';
   if (!comparison) {
     return (
       <Card>
@@ -1486,7 +1540,7 @@ function CreditCardReconciliationValueSummary({
         <div>
           <h2 className="text-lg font-semibold text-text">Conferência dos valores</h2>
           <p className="mt-1 text-sm text-text-muted">
-            Comparação calculada entre o arquivo e os lançamentos da fatura escolhida.
+            Comparação entre {isOpenFinance ? 'os lançamentos do Open Finance' : 'o arquivo'} e os lançamentos da fatura escolhida.
           </p>
         </div>
         <span
@@ -1501,7 +1555,7 @@ function CreditCardReconciliationValueSummary({
       <div className="mt-4 grid gap-3 sm:grid-cols-3">
         <div className="rounded-xl border border-border bg-elevated px-4 py-3">
           <div className="text-xs uppercase tracking-[0.12em] text-text-muted">
-            Total comparável do arquivo
+            Total comparável do {isOpenFinance ? 'Open Finance' : 'arquivo'}
           </div>
           <div className="mt-1 text-xl font-semibold text-text">
             {formatCurrency(comparison.file.comparableAmount)}
@@ -1599,7 +1653,7 @@ function CreditCardReconciliationValueSummary({
           </div>
         </div>
         <p className="mt-2 text-xs text-text-subtle">
-          Os sinais representam o total do Zenit menos o total comparável do arquivo.
+          Os sinais representam o total do Zenit menos o total comparável do {isOpenFinance ? 'Open Finance' : 'arquivo'}.
         </p>
       </div>
 
@@ -1611,7 +1665,7 @@ function CreditCardReconciliationValueSummary({
               <thead className="bg-elevated text-left text-text-muted">
                 <tr>
                   <th className="px-3 py-2 font-medium">Lançamento</th>
-                  <th className="px-3 py-2 text-right font-medium">Arquivo</th>
+                  <th className="px-3 py-2 text-right font-medium">{isOpenFinance ? 'Open Finance' : 'Arquivo'}</th>
                   <th className="px-3 py-2 text-right font-medium">Zenit</th>
                   <th className="px-3 py-2 text-right font-medium">Diferença</th>
                 </tr>
@@ -1644,7 +1698,7 @@ function CreditCardReconciliationValueSummary({
 
       {comparison.missingItems.length > 0 && (
         <div className="mt-5">
-          <h3 className="font-semibold text-text">Itens do arquivo ausentes no Zenit</h3>
+          <h3 className="font-semibold text-text">Itens do {isOpenFinance ? 'Open Finance' : 'arquivo'} ausentes no Zenit</h3>
           <div className="mt-2 space-y-2">
             {comparison.missingItems.map((item) => {
               const resolution = missingItemResolution(item.itemId);
@@ -1698,6 +1752,7 @@ function CreditCardReconciliationValueSummary({
         </div>
       )}
 
+      {!isOpenFinance && (
       <div className="mt-5 rounded-xl border border-border bg-elevated px-4 py-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div>
@@ -1750,6 +1805,7 @@ function CreditCardReconciliationValueSummary({
           </div>
         )}
       </div>
+      )}
     </Card>
   );
 }
@@ -1798,6 +1854,7 @@ function CreditCardReconciliationSideBySide({
   onRestore,
   onRetryTargetInvoiceDetail
 }: CreditCardReconciliationSideBySideProps) {
+  const sourceName = preview.statement.sourceType === 'OPEN_FINANCE' ? 'Open Finance' : 'arquivo da fatura';
   const focusedItem = focusedPreviewItemId
     ? preview.items.find((item) => item.id === focusedPreviewItemId) || null
     : null;
@@ -1918,7 +1975,7 @@ function CreditCardReconciliationSideBySide({
           <div className="shrink-0 border-b border-border bg-surface px-4 py-4">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h2 className="font-semibold text-text">Itens do arquivo da fatura</h2>
+                <h2 className="font-semibold text-text">Itens do {sourceName}</h2>
                 <p className="mt-1 text-sm text-text-muted">
                   Selecione um item para localizar sua possível correspondência no Zenit.
                 </p>
@@ -1931,12 +1988,12 @@ function CreditCardReconciliationSideBySide({
 
           <div
             role="region"
-            aria-label="Itens do arquivo da fatura"
+            aria-label={`Itens do ${sourceName}`}
             tabIndex={0}
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3"
           >
             {items.length > 0 ? (
-              <ul aria-label="Itens analisados do arquivo da fatura" className="space-y-2">
+              <ul aria-label={`Itens analisados do ${sourceName}`} className="space-y-2">
                 {items.map((item) => {
                   const selectable = isManuallyImportable(item);
                   const itemCommitLoading = committingItemIds.includes(item.id);
@@ -2014,6 +2071,7 @@ function CreditCardReconciliationSideBySide({
                               <span className="mt-2 block font-medium text-text">
                                 {item.sourceDescription}
                               </span>
+                              <CardBankMetadata item={item} />
                               <span className="mt-1 block text-sm text-text-muted">
                                 {bankDateLabel} • parcela{' '}
                                 {formatInstallmentLabel(
@@ -2142,7 +2200,7 @@ function CreditCardReconciliationSideBySide({
             {focusedItem && sessionStatus === 'OPEN' && (
               <div className="mt-3 flex flex-wrap items-start gap-2">
                 {renderFixedLinkAction(focusedItem)}
-                {focusedResolution === 'PENDING' && focusedItem.canImportAsCredit && (
+                {focusedResolution === 'PENDING' && focusedItem.canImportAsCredit && !isOpenFinanceExactMatch(focusedItem) && (
                   <Button
                     variant="accent"
                     onClick={() => onAddCredit(focusedItem)}
@@ -2378,6 +2436,12 @@ function CreditCardReconciliationPageInner() {
   const [loadingCard, setLoadingCard] = useState(true);
   const [invoices, setInvoices] = useState<ReconciliationInvoiceListItem[]>([]);
   const [invoicesLoading, setInvoicesLoading] = useState(true);
+  const openFinance = useCreditCardOpenFinance(Boolean(card));
+  const cardLink = openFinance.linkFor(accountId);
+  const [bankData, setBankData] = useState<OpenFinanceBills | null>(null);
+  const [bankLoading, setBankLoading] = useState(false);
+  const [billKey, setBillKey] = useState('');
+  const [showSource, setShowSource] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
   const [fileBase64, setFileBase64] = useState('');
   const [fileSourceType, setFileSourceType] = useState<CreditCardReconciliationSourceType | null>(null);
@@ -2434,18 +2498,34 @@ function CreditCardReconciliationPageInner() {
     () => getCreditCardReconciliationSourceType(card?.bank, card?.bankCode, card?.bankName),
     [card]
   );
-  const activeSourceType = fileSourceType || preview?.statement.sourceType || session?.sourceType || reconciliationSourceType;
+  const activeSourceType = fileSourceType || reconciliationSourceType;
   const sourceConfig = activeSourceType
     ? RECONCILIATION_SOURCE_CONFIG[activeSourceType]
     : null;
+  const isOpenFinancePreview = preview?.statement.sourceType === 'OPEN_FINANCE';
+  const issuerComparison = getIssuerComparison(preview);
   const targetInvoiceOptions = useMemo(
-    () => buildTargetInvoiceOptions(card, invoices),
-    [card, invoices]
+    () => buildTargetInvoiceOptions(card, invoices, bankData?.bills),
+    [card, invoices, bankData]
   );
   const selectedTargetInvoice = useMemo(
     () =>
       targetInvoiceOptions.find((option) => option.key === selectedTargetInvoiceKey) || null,
     [selectedTargetInvoiceKey, targetInvoiceOptions]
+  );
+  const bankTargets = useMemo(() => {
+    const targets = new Map<string, TargetInvoiceOption>();
+    for (const bill of bankData?.bills ?? []) {
+      const reference = referenceForBill(card, bill);
+      const target = targetInvoiceOptions.find((option) => reference
+        ? option.referenceYear === reference.referenceYear && option.referenceMonth === reference.referenceMonth
+        : getCalendarDateValue(option.dueDate)?.slice(0, 7) === bill.dueDate.slice(0, 7));
+      if (target) targets.set(bill.key, target);
+    }
+    return targets;
+  }, [bankData, card, targetInvoiceOptions]);
+  const hasMatchingBill = Boolean(
+    cardLink?.active && selectedTargetInvoice && bankTargets.get(billKey)?.key === selectedTargetInvoice.key
   );
   const targetInvoiceTransactions = useMemo(
     () => targetInvoiceDetail?.transactions || [],
@@ -2749,17 +2829,15 @@ function CreditCardReconciliationPageInner() {
       !sessionLoading &&
       sessionReadyTargetKey === selectedSessionTargetKey
   );
-  const fileSelectionDisabled =
+  const sourceBusy =
     invoicesLoading ||
-    !selectedTargetInvoice ||
     previewLoading ||
     commitLoading ||
     hasPendingSingleCommit ||
     hasDecisionInFlight ||
     sessionLoading ||
-    !sessionTargetReady ||
-    sessionActionLoading !== null ||
-    sessionCompleted;
+    sessionActionLoading !== null;
+  const fileSelectionDisabled = sourceBusy || bankLoading || !sessionTargetReady || sessionCompleted;
 
   useEffect(() => {
     if (!router.isReady || Number.isNaN(accountId)) {
@@ -3033,6 +3111,7 @@ function CreditCardReconciliationPageInner() {
     setSession(workspace.session);
     setSessionProgress(workspace.progress);
     setPreview(nextPreview);
+    if (nextPreview) setShowSource(false);
     setCommitResult(workspace.commitResult || null);
     setFileName(workspace.session?.fileName || nextPreview?.statement.fileName || null);
     setFileBase64('');
@@ -3132,6 +3211,7 @@ function CreditCardReconciliationPageInner() {
   }
 
   async function requestValueAnalysis() {
+    if (isOpenFinancePreview) return;
     if (!session || !preview?.valueComparison) {
       setValueAnalysisError('Carregue uma conciliação antes de solicitar o parecer da IA.');
       return;
@@ -3224,12 +3304,17 @@ function CreditCardReconciliationPageInner() {
   }
 
   async function runPreview() {
-    if (!fileBase64 || !fileName || !fileSourceType) {
+    if (bankData && !hasMatchingBill) {
+      addToast('Selecione a fatura do Open Finance para o mesmo mês de vencimento.', 'error');
+      return;
+    }
+
+    if (!bankData && (!fileBase64 || !fileName || !fileSourceType)) {
       addToast(sourceConfig?.analyzeFileMessage || 'Selecione a fatura antes de analisar', 'error');
       return;
     }
 
-    if (!reconciliationSourceType) {
+    if (!bankData && !reconciliationSourceType) {
       addToast('Cartao sem fonte de conciliacao suportada', 'error');
       return;
     }
@@ -3257,11 +3342,11 @@ function CreditCardReconciliationPageInner() {
         expectedRevision?: number
       ) =>
         api.post(`/financial/credit-cards/${accountId}/reconciliation/sessions`, {
-          sourceType: fileSourceType,
+          ...(bankData
+            ? { sourceType: 'OPEN_FINANCE', billKey }
+            : { sourceType: fileSourceType, fileBase64, fileName }),
           targetReferenceYear: selectedTargetInvoice.referenceYear,
           targetReferenceMonth: selectedTargetInvoice.referenceMonth,
-          fileBase64,
-          fileName,
           ...(replace ? { replace: true, expectedSessionId, expectedRevision } : {})
         });
 
@@ -3284,9 +3369,10 @@ function CreditCardReconciliationPageInner() {
 
         confirmation.confirm(
           {
-            title: 'Substituir arquivo da conciliação?',
-            message:
-              'Já existe uma conciliação em andamento para esta referência com outro arquivo. O arquivo salvo e os checkpoints atuais serão substituídos. Os lançamentos financeiros e os vínculos já efetivados serão preservados.',
+            title: bankData || isOpenFinancePreview ? 'Substituir origem da conciliação?' : 'Substituir arquivo da conciliação?',
+            message: bankData || isOpenFinancePreview
+              ? 'Já existe uma conciliação para esta referência. A prévia salva e as decisões de revisão serão substituídas. Os lançamentos e os vínculos já efetivados serão preservados.'
+              : 'Já existe uma conciliação em andamento para esta referência com outro arquivo. O arquivo salvo e os checkpoints atuais serão substituídos. Os lançamentos financeiros e os vínculos já efetivados serão preservados.',
             confirmText: 'Substituir e reiniciar',
             cancelText: 'Cancelar',
             type: 'danger'
@@ -3465,7 +3551,24 @@ function CreditCardReconciliationPageInner() {
   }
 
   function handleTargetInvoiceChange(nextTargetInvoiceKey: string) {
+    setBillKey('');
     transitionToTargetInvoice(nextTargetInvoiceKey);
+  }
+
+  function handleBankData(data: OpenFinanceBills | null) {
+    fileReadRequestIdRef.current += 1;
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    setFileName(null);
+    setFileBase64('');
+    setFileSourceType(null);
+    setBillKey('');
+    setBankData(data);
+  }
+
+  function selectBankBill(bill: OpenFinanceBill | undefined) {
+    const target = bill && bankTargets.get(bill.key);
+    setBillKey(target && bill ? bill.key : '');
+    if (target) transitionToTargetInvoice(target.key);
   }
 
   function handleLocalSystemSelectionChange(itemId: string, transactionKey: string) {
@@ -3532,7 +3635,9 @@ function CreditCardReconciliationPageInner() {
     try {
       const csv = buildCreditCardReconciliationCsv({
         cardName: card?.name || 'Cartao',
-        sourceLabel: RECONCILIATION_SOURCE_CONFIG[preview.statement.sourceType]?.sourceLabel || preview.statement.sourceType,
+        sourceLabel: preview.statement.sourceType === 'OPEN_FINANCE'
+          ? 'Open Finance'
+          : RECONCILIATION_SOURCE_CONFIG[preview.statement.sourceType].sourceLabel,
         statusFilterLabel: statusFilter === 'ALL' ? 'Todos' : getStatusLabel(statusFilter),
         fileName,
         preview: {
@@ -3968,8 +4073,9 @@ function CreditCardReconciliationPageInner() {
     confirmation.confirm(
       {
         title: 'Reiniciar conciliação?',
-        message:
-          'O arquivo salvo e os checkpoints de andamento serão removidos. Os lançamentos financeiros já criados e os vínculos com transações fixas já efetivados serão preservados.',
+        message: isOpenFinancePreview
+          ? 'A prévia do Open Finance e as decisões de revisão serão removidas. Os lançamentos e os vínculos já efetivados serão preservados.'
+          : 'O arquivo salvo e os checkpoints de andamento serão removidos. Os lançamentos financeiros já criados e os vínculos com transações fixas já efetivados serão preservados.',
         confirmText: 'Reiniciar conciliação',
         cancelText: 'Cancelar',
         type: 'danger'
@@ -4097,13 +4203,18 @@ function CreditCardReconciliationPageInner() {
 
       <div className="mb-6 mt-4 flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold text-text">Conciliacao de fatura</h1>
+          <h1 className="text-2xl font-semibold text-text">Conciliação de fatura</h1>
           <p className="mt-1 text-sm text-text-muted">
-            Compare a fatura importada com as compras ja lancadas no cartao e crie os
-            pendentes.
+            Compare os lançamentos da fatura com as compras do cartão. Você escolhe o que vincular ou importar.
           </p>
         </div>
         <div className="flex flex-wrap gap-3">
+          {preview && (openFinance.available || isOpenFinancePreview) && (
+            <Button variant="outline" onClick={() => setShowSource(!showSource)}
+              disabled={sourceBusy || bankLoading} aria-expanded={showSource}>
+              {showSource ? 'Voltar à prévia' : 'Escolher outra fatura'}
+            </Button>
+          )}
           <Link href={`/financial/credit-cards/${accountId}/invoices`}>
             <Button variant="outline" className="flex items-center gap-2">
               <ArrowLeft size={16} />
@@ -4123,28 +4234,51 @@ function CreditCardReconciliationPageInner() {
             Nao foi possivel localizar o cartao selecionado.
           </div>
         </Card>
-      ) : !reconciliationSourceType || !sourceConfig ? (
+      ) : !sourceConfig && !preview && !openFinance.available && !openFinance.error ? (
         <Card>
           <div className="flex flex-col items-center gap-3 py-10 text-center">
             <AlertTriangle className="text-tone-amber" size={40} />
             <div className="text-lg font-semibold text-text">
-              {sourceConfig?.unsupportedTitle || 'Conciliacao indisponivel para este cartao'}
+              Conciliação indisponível para este cartão
             </div>
             <p className="max-w-2xl text-sm text-text-muted">
-              {sourceConfig?.unsupportedDescription ||
-                'No momento a conciliacao aceita apenas formatos homologados por banco.'}
+              Não há um formato de arquivo compatível nem acesso ao Open Finance para este cartão.
             </p>
           </div>
         </Card>
       ) : (
         <div className="space-y-6">
-          {!preview && (
+          {(!preview || showSource) && (
             <Card className={sessionLoading ? 'hidden' : ''}>
               <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
-              <div className="rounded-xl border border-border bg-elevated p-4">
-                <div className="text-xs uppercase tracking-[0.18em] text-text-muted">
-                  Arquivo da fatura
+              <div className="min-w-0 rounded-xl border border-border bg-elevated p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs uppercase tracking-[0.18em] text-text-muted">
+                    {openFinance.available ? 'Origem da fatura' : 'Arquivo da fatura'}
+                  </span>
+                  {sourceConfig && bankData && (
+                    <button type="button" className="text-sm font-medium text-accent underline disabled:opacity-60"
+                      disabled={bankLoading || sourceBusy} onClick={() => handleBankData(null)}>
+                      Usar arquivo
+                    </button>
+                  )}
                 </div>
+                <CreditCardOpenFinanceSource
+                  accountId={accountId}
+                  link={cardLink}
+                  available={openFinance.available}
+                  loadError={openFinance.error}
+                  retry={openFinance.reload}
+                  disabled={sourceBusy}
+                  loading={bankLoading}
+                  setLoading={setBankLoading}
+                  data={bankData}
+                  billKey={billKey}
+                  onLoad={handleBankData}
+                  onSelect={selectBankBill}
+                  canUse={(bill) => bankTargets.has(bill.key)}
+                />
+                {sourceConfig && !bankData && (
                 <div className="mt-3 rounded-xl border border-dashed border-border-strong bg-elevated px-4 py-3">
                   <div className="flex items-center gap-3">
                     <div className="rounded-lg border border-accent/30 bg-accent/10 p-2 text-accent">
@@ -4179,41 +4313,34 @@ function CreditCardReconciliationPageInner() {
                       />
                     </label>
                     <span className="min-w-0 flex-1 truncate text-sm text-text-muted">
-                      {fileName || 'Nenhum arquivo escolhido'}
+                      {(fileBase64 && fileName) || 'Nenhum arquivo escolhido'}
                     </span>
                   </div>
                 </div>
+                )}
               </div>
 
-              <div className="rounded-xl border border-border bg-elevated p-4">
+              <div className="min-w-0 rounded-xl border border-border bg-elevated p-4">
                 <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                   <span className="text-xs uppercase tracking-[0.18em] text-text-muted">
-                    Cartao selecionado
+                    Cartão selecionado
                   </span>
                   <span className="text-lg font-semibold text-text">{card.name}</span>
                   <span className="text-sm text-text-muted">
-                    {card.bank?.name || card.bankName || 'Banco nao informado'}
+                    {card.bank?.name || card.bankName || 'Banco não informado'}
                   </span>
                 </div>
 
                 <div className="mt-3 flex flex-col gap-3 xl:flex-row xl:items-center">
                   <div className="min-w-0 flex-1">
                     <div className="mb-1 text-xs uppercase tracking-[0.18em] text-text-muted">
-                      Fatura-alvo da conciliacao
+                      Fatura no Cash
                     </div>
                     <select
+                      aria-label="Fatura no Cash"
                       value={selectedTargetInvoiceKey}
                       onChange={(event) => handleTargetInvoiceChange(event.target.value)}
-                      disabled={
-                        invoicesLoading ||
-                        sessionLoading ||
-                        previewLoading ||
-                        commitLoading ||
-                        hasPendingSingleCommit ||
-                        hasDecisionInFlight ||
-                        sessionActionLoading !== null ||
-                        targetInvoiceOptions.length === 0
-                      }
+                      disabled={sourceBusy || bankLoading || targetInvoiceOptions.length === 0}
                       className="w-full rounded border border-border bg-background px-3 py-2 text-sm text-text focus:border-accent focus:outline-none focus:ring disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {targetInvoiceOptions.length === 0 ? (
@@ -4225,7 +4352,9 @@ function CreditCardReconciliationPageInner() {
                       ) : (
                         targetInvoiceOptions.map((option) => (
                           <option key={option.key} value={option.key}>
-                            {getTargetInvoiceOptionLabel(option)}
+                            {bankData
+                              ? `${formatReference(option.referenceMonth, option.referenceYear)} · vence ${formatCalendarDate(option.dueDate)}`
+                              : getTargetInvoiceOptionLabel(option)}
                           </option>
                         ))
                       )}
@@ -4235,18 +4364,7 @@ function CreditCardReconciliationPageInner() {
                   <Button
                     variant="accent"
                     onClick={() => void runPreview()}
-                    disabled={
-                      !fileBase64 ||
-                      !sessionTargetReady ||
-                      previewLoading ||
-                      commitLoading ||
-                      hasPendingSingleCommit ||
-                      hasDecisionInFlight ||
-                      sessionLoading ||
-                      sessionCompleted ||
-                      invoicesLoading ||
-                      !selectedTargetInvoice
-                    }
+                    disabled={fileSelectionDisabled || (bankData ? !hasMatchingBill : !fileBase64)}
                     className="flex shrink-0 items-center justify-center gap-2 xl:mt-5"
                   >
                     {previewLoading ? (
@@ -4265,7 +4383,7 @@ function CreditCardReconciliationPageInner() {
 
                 {selectedTargetInvoice && (
                   <div className="mt-3 text-xs text-text-muted">
-                    Referencia escolhida:{' '}
+                    Referência escolhida ·{' '}
                     <span className="text-text">
                       {formatReference(
                         selectedTargetInvoice.referenceMonth,
@@ -4276,6 +4394,15 @@ function CreditCardReconciliationPageInner() {
                       {selectedTargetInvoice.isProjected ? ' • projetada' : ''}
                     </span>
                   </div>
+                )}
+                {bankData && (
+                  <p className="mt-2 text-xs text-text-muted">
+                    {sessionCompleted
+                      ? 'Reabra a conciliação concluída para fazer alterações.'
+                      : hasMatchingBill
+                        ? 'Confira a referência sugerida pelo mês de vencimento. A análise não importa lançamentos.'
+                        : 'Escolha a fatura do banco para localizar o mês de referência no Cash.'}
+                  </p>
                 )}
               </div>
               </div>
@@ -4314,15 +4441,17 @@ function CreditCardReconciliationPageInner() {
                     <>
                       <div className="flex items-baseline gap-2">
                         <span className="text-xs uppercase tracking-[0.14em] text-text-muted">
-                          Arquivo
+                          {isOpenFinancePreview ? 'Open Finance' : 'Arquivo'}
                         </span>
                         <span className="font-semibold text-text">
-                          {formatCurrency(preview.valueComparison.file.comparableAmount)}
+                          {formatCurrency(issuerComparison
+                            ? preview.statement.totalAmount
+                            : preview.valueComparison.file.comparableAmount)}
                         </span>
                       </div>
                       <div className="flex items-baseline gap-2">
                         <span className="text-xs uppercase tracking-[0.14em] text-text-muted">
-                          Zenit
+                          {isOpenFinancePreview ? 'Cash' : 'Zenit'}
                         </span>
                         <span className="font-semibold text-text">
                           {formatCurrency(preview.valueComparison.zenit.totalAmount)}
@@ -4333,9 +4462,15 @@ function CreditCardReconciliationPageInner() {
                           Diferença
                         </span>
                         <span className="font-semibold text-text">
-                          {formatCurrency(preview.valueComparison.absoluteDifferenceAmount)}
+                          {formatCurrency(issuerComparison?.difference ?? preview.valueComparison.absoluteDifferenceAmount)}
                         </span>
                       </div>
+                      {issuerComparison?.differsFromRows ? (
+                        <span className="text-sm text-tone-amber">
+                          Os lançamentos comparáveis somam {formatCurrency(preview.valueComparison.file.comparableAmount)}.
+                          {' '}Confira a diferença com o total informado pelo banco.
+                        </span>
+                      ) : (
                       <span
                         className={`rounded-full border px-2.5 py-1 text-xs font-semibold ${getValueComparisonStatusClasses(
                           preview.valueComparison.status
@@ -4343,6 +4478,7 @@ function CreditCardReconciliationPageInner() {
                       >
                         {getValueComparisonStatusLabel(preview.valueComparison.status)}
                       </span>
+                      )}
                     </>
                   ) : (
                     <div className="flex items-baseline gap-2">
@@ -4421,26 +4557,26 @@ function CreditCardReconciliationPageInner() {
               <Card>
                 <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
                   <div className="text-lg font-semibold text-text">
-                    Conferencia da conciliacao
+                    Conferência da conciliação
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <div
                       role="group"
                       aria-label="Modo de visualização da conciliação"
-                      className="flex rounded-lg border border-border bg-elevated p-1"
+                      className="grid w-full grid-cols-3 rounded-lg border border-border bg-elevated p-1 sm:flex sm:w-auto"
                     >
                       <button
                         type="button"
                         aria-label="Visualização detalhada"
                         aria-pressed={reconciliationViewMode === 'DETAILED'}
                         onClick={() => changeReconciliationViewMode('DETAILED')}
-                        className={`flex items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                        className={`flex items-center justify-center gap-2 rounded-md px-1 py-2 text-xs font-medium transition-colors sm:px-3 sm:py-1.5 sm:text-sm ${
                           reconciliationViewMode === 'DETAILED'
                             ? 'bg-accent text-on-accent'
                             : 'text-text-muted hover:bg-elevated hover:text-text'
                         }`}
                       >
-                        <Rows3 size={16} />
+                        <Rows3 size={16} className="hidden sm:block" />
                         Detalhada
                       </button>
                       <button
@@ -4448,13 +4584,13 @@ function CreditCardReconciliationPageInner() {
                         aria-label="Visualização lado a lado"
                         aria-pressed={reconciliationViewMode === 'SIDE_BY_SIDE'}
                         onClick={() => changeReconciliationViewMode('SIDE_BY_SIDE')}
-                        className={`flex items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                        className={`flex items-center justify-center gap-2 rounded-md px-1 py-2 text-xs font-medium transition-colors sm:px-3 sm:py-1.5 sm:text-sm ${
                           reconciliationViewMode === 'SIDE_BY_SIDE'
                             ? 'bg-accent text-on-accent'
                             : 'text-text-muted hover:bg-elevated hover:text-text'
                         }`}
                       >
-                        <Columns2 size={16} />
+                        <Columns2 size={16} className="hidden sm:block" />
                         Lado a lado
                       </button>
                       <button
@@ -4462,13 +4598,13 @@ function CreditCardReconciliationPageInner() {
                         aria-label="Resumo da conferência de valores"
                         aria-pressed={reconciliationViewMode === 'SUMMARY'}
                         onClick={() => changeReconciliationViewMode('SUMMARY')}
-                        className={`flex items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                        className={`flex items-center justify-center gap-2 rounded-md px-1 py-2 text-xs font-medium transition-colors sm:px-3 sm:py-1.5 sm:text-sm ${
                           reconciliationViewMode === 'SUMMARY'
                             ? 'bg-accent text-on-accent'
                             : 'text-text-muted hover:bg-elevated hover:text-text'
                         }`}
                       >
-                        <BarChart3 size={16} />
+                        <BarChart3 size={16} className="hidden sm:block" />
                         Resumo
                       </button>
                     </div>
@@ -4540,7 +4676,7 @@ function CreditCardReconciliationPageInner() {
                     </div>
 
                     <div className="mt-4 rounded-xl border border-border bg-elevated px-4 py-3 text-sm text-text-muted">
-                      Selecao atual: <span className="font-semibold text-text">{selectedItems.length}</span>{' '}
+                      Seleção atual · <span className="font-semibold text-text">{selectedItems.length}</span>{' '}
                       item(ns) somando <span className="font-semibold text-text">{formatCurrency(selectedAmount)}</span>.
                       {selectedDraftIssues.missingDescriptionCount > 0 && (
                         <span className="block pt-2 text-tone-amber">
@@ -4734,6 +4870,7 @@ function CreditCardReconciliationPageInner() {
                                 <div className="mt-2 text-base font-semibold text-text">
                                   {item.sourceDescription}
                                 </div>
+                                <CardBankMetadata item={item} />
                                 {shouldShowMatchReason(item) && (
                                   <div className="mt-2 text-sm text-text-muted">
                                     {getReasonLabel(item)}
@@ -4753,7 +4890,7 @@ function CreditCardReconciliationPageInner() {
                               </div>
                               <div className="flex flex-wrap gap-2 lg:justify-end">
                                 {renderFixedLinkAction(item)}
-                                {item.canImportAsCredit && resolution === 'PENDING' && (
+                                {item.canImportAsCredit && !isOpenFinanceExactMatch(item) && resolution === 'PENDING' && (
                                   <Button
                                     variant="accent"
                                     onClick={() => setCreditItemId(item.id)}
@@ -5262,9 +5399,10 @@ function CreditCardReconciliationPageInner() {
 }
 
 export default function CreditCardReconciliationPage() {
+  const { query } = useRouter();
   return (
     <PageGuard requiredRole="USER" requiredPermission="FINANCIAL_ACCOUNTS">
-      <CreditCardReconciliationPageInner />
+      <CreditCardReconciliationPageInner key={String(query.accountId)} />
     </PageGuard>
   );
 }

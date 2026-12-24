@@ -30,6 +30,23 @@ function responseDouble() {
 }
 
 describe('credit-card reconciliation session route validation boundaries', () => {
+  it.each([
+    [{}, true],
+    [{ fileBase64: 'YQ==', fileName: 'fake.json' }, false],
+    [{ movements: [] }, false],
+    [{ billKey: 'invalid' }, false],
+    [{ replace: true }, false]
+  ])('only accepts the server bill key for Open Finance %j', (extra, accepted) => {
+    const validate = validationMiddleware('/credit-cards/:accountId/reconciliation/sessions', 'post');
+    const req: any = {
+      method: 'POST', params: { accountId: '12' }, query: {},
+      body: { sourceType: 'OPEN_FINANCE', targetReferenceYear: 2026, targetReferenceMonth: 8,
+        billKey: 'b'.repeat(64), ...extra }
+    };
+    const next = jest.fn();
+    validate(req, responseDouble(), next);
+    expect(next).toHaveBeenCalledTimes(accepted ? 1 : 0);
+  });
   it('blocks the mutable legacy commit endpoint', async () => {
     const commitSpy = jest.spyOn(CreditCardStatementReconciliationService, 'commit');
     const response = responseDouble();

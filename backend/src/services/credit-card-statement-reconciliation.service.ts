@@ -22,6 +22,7 @@ import { loadReconciliationDescriptionSuggestions } from './reconciliation-descr
 import { logger } from '../utils/logger';
 import { parseDecimal } from '../utils/money';
 import { parseCreditCardOfx } from './credit-card-ofx-parser';
+import type { CardSnapshot } from './credit-card-open-finance-snapshot';
 import {
   addMonthsClamped,
   buildCreditCardInvoiceReferenceForMonth,
@@ -34,7 +35,7 @@ const CAIXA_BANK_CODE = 'CAIXA_ECONOMICA_FEDERAL';
 const BRADESCO_BANK_CODE = 'BRADESCO';
 const NUBANK_BANK_CODE = 'NUBANK';
 
-export type CreditCardReconciliationSourceType = 'CAIXA_PDF' | 'BRADESCO_CSV' | 'NUBANK_CSV' | 'NUBANK_OFX';
+export type CreditCardReconciliationSourceType = 'CAIXA_PDF' | 'BRADESCO_CSV' | 'NUBANK_CSV' | 'NUBANK_OFX' | 'OPEN_FINANCE';
 export type CreditCardReconciliationItemStatus =
   | 'OK'
   | 'SIMILAR'
@@ -57,6 +58,7 @@ type StatementDirection = 'DEBIT' | 'CREDIT';
 type StatementDatePrecision = 'PURCHASE_DATE' | 'STATEMENT_REFERENCE';
 
 type ParsedStatementItem = {
+  openFinance?: CardSnapshot['items'][number]['openFinance'];
   id: string;
   sequence: number;
   kind: CreditCardReconciliationItemKind;
@@ -78,6 +80,7 @@ type ParsedStatementItem = {
 };
 
 type ParsedStatement = {
+  openFinance?: { billKey: string };
   sourceType: CreditCardReconciliationSourceType;
   fileName: string | null;
   dueDate: Date;
@@ -109,6 +112,7 @@ type ExistingTransactionCandidate = {
   status: TransactionStatus;
   purchaseGroupId: string | null;
   importSourceType?: CreditCardReconciliationSourceType | null;
+  openFinanceCardMovementKey?: string | null;
   importSourceDescription?: string | null;
   creditCardInvoice: {
     id: number;
@@ -141,6 +145,7 @@ type FixedDescriptionAliasMap = Map<string, number>;
 const SIMILAR_AMOUNT_TOLERANCE_CENTS = 10;
 
 export type ReconciliationPreviewItem = {
+  openFinance?: ParsedStatementItem['openFinance'];
   id: string;
   sequence: number;
   status: CreditCardReconciliationItemStatus;
@@ -253,6 +258,7 @@ export type ReconciliationValueComparison = {
 
 export type ReconciliationPreviewResult = {
   statement: {
+    openFinance?: ParsedStatement['openFinance'];
     sourceType: CreditCardReconciliationSourceType;
     fileName: string | null;
     dueDate: string;
@@ -1895,6 +1901,7 @@ function classifyMatches(
     ? fixedDescriptionAliases.get(normalizeFixedDescriptionAlias(item.sourceDescription))
     : undefined;
   candidates = candidates.filter(candidate => (candidate.direction ?? 'DEBIT') === item.direction &&
+    (!item.openFinance || !candidate.openFinanceCardMovementKey || candidate.openFinanceCardMovementKey === item.id) &&
     (!candidate.requiresFixedAlias || candidate.fixedTemplateId === mappedTemplateId));
 
   const amount = parseDecimal(item.amount);
@@ -2174,6 +2181,7 @@ async function loadCandidateTransactions(params: {
         recurringTransactionId: true,
         occurrenceKey: true,
         importSourceType: true,
+        openFinanceCardMovementKey: true,
         importSourceDescription: true,
         type: true,
         creditCardCreditKind: true,
@@ -2278,6 +2286,7 @@ function mapInvoiceTransactionToCandidate(params: {
       : params.transaction.status,
     purchaseGroupId: params.transaction.purchaseGroupId ?? null,
     importSourceType: params.transaction.importSourceType ?? null,
+    openFinanceCardMovementKey: params.transaction.openFinanceCardMovementKey ?? null,
     importSourceDescription: params.transaction.importSourceDescription ?? null,
     creditCardInvoice: {
       id: params.invoice.id ?? 0,
@@ -2333,6 +2342,7 @@ async function loadTargetInvoiceCandidates(params: {
             status: true,
             purchaseGroupId: true,
             importSourceType: true,
+            openFinanceCardMovementKey: true,
             importSourceDescription: true,
             occurrenceKey: true,
             recurringTransactionId: true,
@@ -2542,7 +2552,8 @@ async function loadProjectedFixedCandidates(params: {
 async function ensureCreditCardAccount(
   accountId: number,
   companyId: number,
-  existingTx?: Prisma.TransactionClient
+  existingTx?: Prisma.TransactionClient,
+  openFinance = false
 ) {
   const account = await (existingTx ?? prisma).financialAccount.findFirst({
     where: {
@@ -2570,6 +2581,8 @@ async function ensureCreditCardAccount(
   if (!account) {
     throw new Error('Cartao de credito nao encontrado');
   }
+
+  if (openFinance) return { ...account, reconciliationSourceType: 'OPEN_FINANCE' as const };
 
   const normalizedBankCode = normalizeComparableText(account.bank?.code || account.bankCode);
   const normalizedBankName = normalizeComparableText(account.bank?.name || account.bankName);
@@ -2690,6 +2703,7 @@ function buildPreviewItems(
       id: item.id,
       sequence: item.sequence,
       status: classification.status,
+      ...(item.openFinance && { openFinance: item.openFinance }),
       reason: classification.reason,
       kind: item.kind,
       direction: item.direction,
@@ -2934,11 +2948,70 @@ function buildValueComparison(
   };
 }
 
+// The only producer of this snapshot is fetchCardSnapshot. HTTP file uploads never accept this type.
+function parseOpenFinanceStatement(
+  snapshot: CardSnapshot,
+  fileName: string | null,
+  target: StatementTargetReference,
+  account: { id: number; statementClosingDay: number | null; statementDueDay: number | null }
+): ParsedStatement {
+  const dueDate = parseYyyyMmDd(snapshot.dueDate);
+  const expected = buildImportedStatementInvoiceReference(target, account).dueDate;
+  if (dueDate.getFullYear() !== expected.getFullYear() || dueDate.getMonth() !== expected.getMonth()) {
+    throw new Error('A fatura selecionada não corresponde ao mês de vencimento previsto no Cash.');
+  }
+  const items: ParsedStatementItem[] = snapshot.items.map((row, index) => {
+    const signed = parseDecimal(row.amount);
+    const direction = signed.isNegative() ? 'CREDIT' : 'DEBIT';
+    const amount = signed.abs().toString();
+    const sourceDescription = row.description.trim() || row.openFinance.descriptionRaw?.trim() || 'Lançamento do cartão';
+    const isPayment = direction === 'CREDIT' && (
+      /^(?:BILL_PAYMENT|CREDIT_CARD_PAYMENT|PAYMENT|PAGAMENTO|PAGAMENTO_FATURA)$/i.test(row.openFinance.operationType || '') ||
+      /^(?:PAG(?:TO|AMENTO)?[ ._-]*(?:DE |DA )?FAT(?:URA)?\b|PGTO\b|PAGTO\b|PAGAMENTO RECEBIDO)/.test(normalizeComparableText(sourceDescription))
+    );
+    const isInstallment = direction === 'DEBIT' && !!row.installmentNumber && !!row.totalInstallments &&
+      row.totalInstallments > 1 && row.installmentNumber <= row.totalInstallments;
+    const kind = isPayment ? 'PAYMENT' : classifyItemKind('STATEMENT', sourceDescription, direction, isInstallment);
+    const date = parseYyyyMmDd(row.purchaseDate || row.date);
+    const missingOriginalDate = isInstallment && !row.purchaseDate && row.installmentNumber! > 1;
+    return {
+      id: row.id,
+      sequence: index + 1,
+      kind,
+      direction,
+      amount,
+      signedAmount: signed.toString(),
+      purchaseDate: missingOriginalDate ? null : date,
+      createDate: missingOriginalDate ? addMonthsClamped(date, 1 - row.installmentNumber!) : date,
+      datePrecision: missingOriginalDate ? 'STATEMENT_REFERENCE' : 'PURCHASE_DATE',
+      installmentNumber: isInstallment ? row.installmentNumber : null,
+      totalInstallments: isInstallment ? row.totalInstallments : null,
+      sourceDescription,
+      sourceSection: getStatementSourceSection(kind),
+      cardSuffix: null,
+      ...resolveImportabilityWithAmount(kind, direction, amount),
+      rawLine: sourceDescription,
+      openFinance: row.openFinance
+    };
+  });
+  return {
+    ...target, sourceType: 'OPEN_FINANCE', fileName, dueDate, totalAmount: snapshot.totalAmount,
+    parsedNetAmount: items.reduce((sum, item) => sum.plus(item.signedAmount), new Prisma.Decimal(0)).toString(),
+    openFinance: { billKey: snapshot.billKey }, items
+  };
+}
+
 async function parseStatementFromSource(params: {
   sourceType: CreditCardReconciliationSourceType;
   fileBase64: string;
   fileName?: string | null;
+  target: StatementTargetReference;
+  account: { id: number; statementClosingDay: number | null; statementDueDay: number | null };
 }) {
+  if (params.sourceType === 'OPEN_FINANCE') {
+    const snapshot: CardSnapshot = JSON.parse(decodeBase64File(params.fileBase64).toString('utf8'));
+    return parseOpenFinanceStatement(snapshot, params.fileName ?? null, params.target, params.account);
+  }
   if (params.sourceType === 'CAIXA_PDF') {
     const buffer = decodeBase64File(params.fileBase64);
     const isPdfBuffer = buffer.subarray(0, 4).toString('ascii') === '%PDF';
@@ -3017,7 +3090,8 @@ export default class CreditCardStatementReconciliationService {
     const account = await ensureCreditCardAccount(
       params.accountId,
       params.companyId,
-      params.existingTx
+      params.existingTx,
+      params.sourceType === 'OPEN_FINANCE'
     );
 
     if (!isCompatibleReconciliationSource(params.sourceType, account.reconciliationSourceType)) {
@@ -3025,6 +3099,8 @@ export default class CreditCardStatementReconciliationService {
     }
 
     const parsedStatement = await parseStatementFromSource({
+      account,
+      target: { referenceYear: params.targetReferenceYear, referenceMonth: params.targetReferenceMonth },
       sourceType: params.sourceType,
       fileBase64: params.fileBase64,
       fileName: params.fileName
@@ -3070,7 +3146,7 @@ export default class CreditCardStatementReconciliationService {
         accountId: params.accountId,
         items: unresolved,
         existingTx: params.existingTx,
-        allowAi: !params.categorySuggestionsByItemId
+        allowAi: params.sourceType !== 'OPEN_FINANCE' && !params.categorySuggestionsByItemId
       });
       for (const item of unresolved) {
         categorySuggestions.delete(item.id);
@@ -3090,6 +3166,7 @@ export default class CreditCardStatementReconciliationService {
     return {
       statement: {
         sourceType: statement.sourceType,
+        ...(statement.openFinance && { openFinance: statement.openFinance }),
         fileName: statement.fileName,
         dueDate: statement.dueDate.toISOString(),
         totalAmount: statement.totalAmount,
@@ -3137,7 +3214,8 @@ export default class CreditCardStatementReconciliationService {
     const account = await ensureCreditCardAccount(
       params.accountId,
       params.companyId,
-      params.existingTx
+      params.existingTx,
+      params.sourceType === 'OPEN_FINANCE'
     );
 
     if (!isCompatibleReconciliationSource(params.sourceType, account.reconciliationSourceType)) {
@@ -3145,6 +3223,8 @@ export default class CreditCardStatementReconciliationService {
     }
 
     const parsedStatement = await parseStatementFromSource({
+      account,
+      target: { referenceYear: params.targetReferenceYear, referenceMonth: params.targetReferenceMonth },
       sourceType: params.sourceType,
       fileBase64: params.fileBase64,
       fileName: params.fileName
@@ -3434,6 +3514,7 @@ export default class CreditCardStatementReconciliationService {
             status: transaction.status,
             purchaseGroupId: transaction.purchaseGroupId,
             importSourceType: params.sourceType,
+            openFinanceCardMovementKey: item.openFinance ? item.id : null,
             importSourceDescription: item.sourceDescription,
             creditCardInvoice: {
               id: transaction.creditCardInvoiceId ?? 0,
@@ -3497,6 +3578,7 @@ export default class CreditCardStatementReconciliationService {
               status: transaction.status,
               purchaseGroupId: transaction.purchaseGroupId,
               importSourceType: params.sourceType,
+              openFinanceCardMovementKey: item.openFinance ? item.id : null,
               importSourceDescription: item.sourceDescription,
               creditCardInvoice: null
             },
@@ -3530,6 +3612,7 @@ export default class CreditCardStatementReconciliationService {
     return {
       statement: {
         sourceType: statement.sourceType,
+        ...(statement.openFinance && { openFinance: statement.openFinance }),
         fileName: statement.fileName,
         dueDate: statement.dueDate.toISOString(),
         totalAmount: statement.totalAmount,
@@ -3551,6 +3634,7 @@ export default class CreditCardStatementReconciliationService {
 }
 
 export const __private__ = {
+  parseOpenFinanceStatement,
   parseCaixaStatementText,
   parseCaixaOpenStatementText,
   parseBradescoStatementText,

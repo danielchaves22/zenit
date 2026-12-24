@@ -14,6 +14,36 @@ import { getBankIconPath } from '../catalogs/bank-catalog';
 
 type AccountWithBank = Prisma.FinancialAccountGetPayload<{ include: { bank: true } }>;
 
+type AccountActor = { userId: number; role: string };
+
+async function validatePaymentAccount(
+  id: number | null | undefined,
+  type: AccountType,
+  companyId: number,
+  actor?: AccountActor,
+  cardId?: number
+) {
+  if (id == null) return;
+  if (type !== 'CREDIT_CARD' || id === cardId || !actor?.userId) {
+    throw new Error('Conta pagadora inválida para este cartão.');
+  }
+  const privileged = actor.role === 'ADMIN' || actor.role === 'SUPERUSER';
+  const account = await prisma.financialAccount.findFirst({
+    where: {
+      id,
+      companyId,
+      isActive: true,
+      type: { in: ['CHECKING', 'SAVINGS'] },
+      purpose: 'GENERAL',
+      ...(privileged ? {} : { userAccess: { some: { userId: actor.userId, companyId } } })
+    },
+    select: { id: true }
+  });
+  if (!account) {
+    throw new Error('Conta pagadora indisponível. Escolha uma conta corrente ou poupança ativa deste espaço.');
+  }
+}
+
 function serializeAccountBank(account: AccountWithBank) {
   return {
     ...account,
@@ -108,10 +138,11 @@ export default class FinancialAccountService {
     allowNegativeBalance?: boolean;
     creditLimit?: number | string | null;
     cardColor?: string | null;
+    creditCardPaymentAccountId?: number | null;
     statementClosingDay?: number | null;
     statementDueDay?: number | null;
     companyId: number;
-  }): Promise<FinancialAccount> {
+  }, actor?: AccountActor): Promise<FinancialAccount> {
     const {
       name,
       type,
@@ -145,6 +176,7 @@ export default class FinancialAccountService {
       statementClosingDay,
       statementDueDay
     );
+    await validatePaymentAccount(data.creditCardPaymentAccountId, type, companyId, actor);
     const linkedBank = await BankService.resolveLinkedBank(bankId);
 
     return prisma.financialAccount.create({
@@ -159,6 +191,7 @@ export default class FinancialAccountService {
         allowNegativeBalance: finalAllowNegativeBalance,
         creditLimit: creditCardConfig.creditLimit,
         cardColor,
+        creditCardPaymentAccountId: data.creditCardPaymentAccountId,
         statementClosingDay: creditCardConfig.statementClosingDay,
         statementDueDay: creditCardConfig.statementDueDay,
         companyId
@@ -179,9 +212,11 @@ export default class FinancialAccountService {
       allowNegativeBalance: boolean;
       creditLimit?: number | string | null;
       cardColor?: string | null;
+      creditCardPaymentAccountId?: number | null;
       statementClosingDay?: number | null;
       statementDueDay?: number | null;
-    }>
+    }>,
+    actor?: AccountActor
   ): Promise<FinancialAccount> {
     const account = await prisma.financialAccount.findUnique({
       where: { id }
@@ -227,6 +262,7 @@ export default class FinancialAccountService {
         : account.statementClosingDay,
       data.statementDueDay !== undefined ? data.statementDueDay : account.statementDueDay
     );
+    await validatePaymentAccount(data.creditCardPaymentAccountId, nextType, account.companyId, actor, id);
     const linkedBank =
       data.bankId !== undefined ? await BankService.resolveLinkedBank(data.bankId) : null;
 
@@ -243,6 +279,7 @@ export default class FinancialAccountService {
         allowNegativeBalance: nextAllowNegativeBalance,
         creditLimit: creditCardConfig.creditLimit,
         cardColor: data.cardColor,
+        creditCardPaymentAccountId: nextType === 'CREDIT_CARD' ? data.creditCardPaymentAccountId : null,
         statementClosingDay: creditCardConfig.statementClosingDay,
         statementDueDay: creditCardConfig.statementDueDay
       }
@@ -307,7 +344,14 @@ export default class FinancialAccountService {
       orderBy: [{ name: 'asc' }, { type: 'asc' }]
     });
 
-    return accounts.map(serializeAccountBank);
+    const allowed = accountIds && new Set(accountIds);
+    return accounts.map(account => ({
+      ...serializeAccountBank(account),
+      creditCardPaymentAccountId:
+        allowed && account.creditCardPaymentAccountId && !allowed.has(account.creditCardPaymentAccountId)
+          ? null
+          : account.creditCardPaymentAccountId
+    }));
   }
 
   static async getAccountById(id: number): Promise<FinancialAccount | null> {

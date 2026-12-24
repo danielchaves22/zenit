@@ -31,6 +31,18 @@ Clique em **Importar selecionados** para enviar os itens à fila de conciliaçã
 
 **Desvincular** interrompe as consultas pelo Cash e mantém a conciliação anterior. Para revogar o acesso do provedor, use o Passport e as opções de consentimento no seu banco.
 
+### Cartões e faturas
+
+Em **Cartões de crédito**, edite o cartão. Se quiser, escolha a **Conta financeira vinculada**. O Cash a sugere ao pagar a fatura e permite escolher outra no momento do pagamento. Uma conta pode pagar vários cartões.
+
+Em **Conexão do banco emissor**, confira o banco sugerido ou escolha outra conexão do Passport. Clique em **Consultar cartões**, selecione o cartão pelo final do número e salve. Você pode fazer isso mesmo sem indicar uma conta pagadora. Cada cartão do Open Finance só pode estar vinculado a um cartão do Cash.
+
+Na conciliação do cartão, clique em **Consultar Open Finance** e escolha a fatura pelo vencimento. Se o fechamento for em um mês e o vencimento no seguinte, a referência do Cash continua sendo o mês do fechamento. Confira o total do banco e a diferença para o Cash. Faturas já pagas no Cash ficam bloqueadas. A seção **Sem fatura identificada** mostra para consulta os movimentos dos últimos 60 dias que o banco ainda não associou a uma fatura.
+
+Revise cada correspondência, confirme compras existentes e escolha o que importar. Classifique créditos e estornos separadamente. Pagamentos de fatura são informativos. Ao importar uma parcela, o Cash registra apenas a parcela exibida. As classificações e descrições confirmadas servem de referência para sugestões futuras.
+
+Se a fatura mudar antes da confirmação, consulte de novo. Para uma referência já em conciliação, confirme a substituição da sessão somente se quiser trocar sua origem. Os lançamentos já criados no Cash são preservados.
+
 ## Nova conciliação durante a transição
 
 Em **Contas**, o botão **Nova conciliação · Beta** abre a nova experiência. A opção

@@ -136,17 +136,27 @@ export const commitCreditCardReconciliationSchema = z.object({
     .max(500, 'Quantidade maxima de itens excedida')
 });
 
-export const startCreditCardReconciliationSessionSchema = z.object({
+const sessionTarget = z.object({
   accountId: z.coerce.number().int().positive(),
-  sourceType: sourceTypeSchema,
   targetReferenceYear: targetReferenceYearSchema,
   targetReferenceMonth: targetReferenceMonthSchema,
-  fileBase64: fileBase64Schema,
-  fileName: z.string().trim().min(1, 'Nome do arquivo e obrigatorio').max(255),
   replace: z.boolean().optional().default(false),
   expectedSessionId: sessionIdSchema.optional(),
   expectedRevision: expectedRevisionSchema.optional()
-}).superRefine((value, ctx) => {
+});
+
+// Financial data for this source is always fetched on the server, including on replacement.
+export const startCreditCardReconciliationSessionSchema = z.discriminatedUnion('sourceType', [
+  sessionTarget.extend({
+    sourceType: sourceTypeSchema,
+    fileBase64: fileBase64Schema,
+    fileName: z.string().trim().min(1, 'Nome do arquivo e obrigatorio').max(255)
+  }),
+  sessionTarget.extend({
+    sourceType: z.literal('OPEN_FINANCE'),
+    billKey: z.string().regex(/^[a-f0-9]{64}$/, 'Selecione a fatura do Open Finance.')
+  }).strict()
+]).superRefine((value, ctx) => {
   if (!value.replace) {
     return;
   }

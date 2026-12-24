@@ -1309,6 +1309,7 @@ export default class CreditCardInvoiceService {
     }
 
     const cardIds = cards.map((card) => card.id);
+    const accessibleIds = params.accountIds && new Set(params.accountIds);
     const nextInvoices = await prisma.creditCardInvoice.findMany({
       where: {
         accountId: {
@@ -1383,6 +1384,10 @@ export default class CreditCardInvoiceService {
 
       result.push({
         ...card,
+        creditCardPaymentAccountId:
+          accessibleIds && card.creditCardPaymentAccountId && !accessibleIds.has(card.creditCardPaymentAccountId)
+            ? null
+            : card.creditCardPaymentAccountId,
         bank: card.bank
           ? {
               ...card.bank,
@@ -1876,6 +1881,8 @@ export default class CreditCardInvoiceService {
         archivedAt: null,
         isExternalCreditCardSettlement: false,
         purchaseGroupId: { not: null },
+        // Individual installments already reported by the bank cannot be anticipated again.
+        OR: [{ importSourceType: null }, { importSourceType: { not: 'OPEN_FINANCE' } }],
         creditCardAnticipationItem: null,
         creditCardInvoice: {
           is: {
@@ -1988,6 +1995,7 @@ export default class CreditCardInvoiceService {
           archivedAt: null,
           isExternalCreditCardSettlement: false,
           purchaseGroupId: { not: null },
+          OR: [{ importSourceType: null }, { importSourceType: { not: 'OPEN_FINANCE' } }],
           creditCardAnticipationItem: null,
           creditCardInvoice: {
             is: {

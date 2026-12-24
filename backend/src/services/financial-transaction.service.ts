@@ -130,6 +130,7 @@ type CreditCardPurchaseInstallmentItem = {
 
 type CreditCardPurchaseListItem = {
   groupKey: string;
+  isIndividualInstallment: boolean;
   purchaseGroupId: string | null;
   representativeTransactionId: number;
   description: string;
@@ -153,6 +154,7 @@ type CreditCardPurchaseListItem = {
 
 type CreditCardPurchaseBaseTransaction = {
   id: number;
+  importSourceType: FinancialTransactionImportSourceType | null;
   purchaseGroupId: string | null;
   description: string;
   notes: string | null;
@@ -689,7 +691,10 @@ export default class FinancialTransactionService {
     today.setHours(0, 0, 0, 0);
     const transactions: FinancialTransaction[] = [];
 
-    for (let i = 0; i < installmentCount; i++) {
+    // Open Finance reports each installment separately. Confirm only the selected bill's installment.
+    const currentOnly = data.importSourceType === 'OPEN_FINANCE';
+    for (let i = currentOnly ? anchorInstallmentNumber - 1 : 0;
+      i < (currentOnly ? anchorInstallmentNumber : installmentCount); i++) {
       const scheduledDate = addMonthsClamped(purchaseDate, i);
       const invoiceReference = explicitInvoiceReference
         ? shiftCreditCardInvoiceReference(
@@ -4101,6 +4106,7 @@ export default class FinancialTransactionService {
     const select = {
       id: true,
       purchaseGroupId: true,
+      importSourceType: true,
       description: true,
       notes: true,
       date: true,
@@ -4326,6 +4332,8 @@ export default class FinancialTransactionService {
         installmentAmount: installments[0]?.amount || transaction.amount.toString(),
         totalAmount: totalAmount.toString(),
         installmentCount: installments.length,
+        isIndividualInstallment: transaction.importSourceType === 'OPEN_FINANCE'
+          && installments.length === 1 && installments[0].totalInstallments > 1,
         card: {
           id: transaction.fromAccount.id,
           name: transaction.fromAccount.name

@@ -51,6 +51,7 @@ enum FinancialTransactionImportSourceType {
   BRADESCO_CSV
   NUBANK_CSV
   NUBANK_OFX
+  OPEN_FINANCE
 }
 
 enum TransactionStatus {
@@ -762,6 +763,9 @@ model FinancialAccount {
   cardColor         String?
   statementClosingDay Int?
   statementDueDay   Int?
+  creditCardPaymentAccountId Int?
+  creditCardPaymentAccount FinancialAccount? @relation("CardPaymentAccount", fields: [creditCardPaymentAccountId], references: [id], onDelete: SetNull)
+  paymentCards FinancialAccount[] @relation("CardPaymentAccount")
   isActive          Boolean            @default(true)
   isDefault         Boolean            @default(false)
   allowNegativeBalance Boolean         @default(false)
@@ -790,6 +794,7 @@ model FinancialAccount {
   creditCardReconciliationSessions CreditCardReconciliationSession[]
 
   @@unique([name, type, companyId])
+  @@index([creditCardPaymentAccountId])
   @@index([bankId])
   @@index([companyId])
   @@index([companyId, isDefault]) // ✅ ÍNDICE OTIMIZADO
@@ -855,6 +860,7 @@ model FinancialTransaction {
   notes           String?
   importSourceType FinancialTransactionImportSourceType?
   importSourceDescription String?
+  openFinanceCardMovementKey String? @unique @db.Char(64)
   fromAccountId   Int?
   fromAccount     FinancialAccount?    @relation("FromAccount", fields: [fromAccountId], references: [id])
   toAccountId     Int?
@@ -1154,6 +1160,8 @@ model CreditCardReconciliationSession {
   fileName       String                                @db.VarChar(255)
   fileData       Bytes
   statementSnapshot Json
+  openFinanceAccountKey String? @db.Char(64)
+  openFinanceBillKey    String? @unique @db.Char(64)
   parserVersion  Int                                   @default(1)
   status         CreditCardReconciliationSessionStatus @default(OPEN)
   revision       Int                                   @default(1)
@@ -1232,6 +1240,7 @@ model CreditCardDescriptionHistory {
   accountId         Int
   sourceType        FinancialTransactionImportSourceType
   sourceDescription String
+  openFinance       Json?
   sourceHash        String                               @db.Char(64)
   kind              String
   invoiceId         Int

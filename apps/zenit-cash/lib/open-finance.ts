@@ -19,6 +19,8 @@ export interface OpenFinanceBalance {
 export interface OpenFinanceLink {
   accountId: number;
   connectionId?: number;
+  type?: 'CHECKING' | 'SAVINGS' | 'CREDIT_CARD';
+  active?: boolean;
   bankName: string;
   maskedNumber: string | null;
   balance: OpenFinanceBalance | null;
@@ -37,6 +39,11 @@ export interface OpenFinanceOption {
   maskedNumber: string | null;
   type: 'CHECKING' | 'SAVINGS';
   linked: boolean;
+}
+
+export interface OpenFinanceCardOption extends Omit<OpenFinanceOption, 'type'> {
+  type: 'CREDIT_CARD';
+  connectionId: number;
 }
 
 export interface OpenFinanceLinks {

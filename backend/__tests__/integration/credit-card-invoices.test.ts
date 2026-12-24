@@ -1648,6 +1648,37 @@ describe('Credit card invoices', () => {
     expect(legacyPurchase.installments).toHaveLength(1);
   });
 
+  it('identifies individual Open Finance installments without combining purchases or projecting future payments', async () => {
+    const { purchaseDate, closingDay, dueDay, currentInvoiceReference } = buildCurrentCardCycleConfig();
+    const card = await createCreditCardAccount({
+      creditLimit: 3000,
+      statementClosingDay: closingDay,
+      statementDueDay: dueDay
+    });
+    for (const group of ['a', 'b']) {
+      const transaction = await createLegacyCreditCardPurchase(card.id, {
+        description: 'Loja', purchaseDate, dueDate: currentInvoiceReference.dueDate
+      });
+      await prisma.financialTransaction.update({
+        where: { id: transaction.id },
+        data: {
+          purchaseGroupId: `card-${card.id}-${group}`,
+          installmentNumber: 3, totalInstallments: 6, importSourceType: 'OPEN_FINANCE'
+        }
+      });
+    }
+
+    const response = await request(app).get('/api/financial/credit-card-purchases')
+      .query({ accountIds: [card.id] }).set(authHeaders());
+    expect(response.status).toBe(200);
+    expect(response.body.data).toHaveLength(2);
+    for (const purchase of response.body.data) {
+      expect(purchase).toMatchObject({ isIndividualInstallment: true, installmentCount: 1,
+        installments: [{ installmentNumber: 3, totalInstallments: 6 }] });
+      expect(Number(purchase.totalAmount)).toBe(75);
+    }
+  });
+
   it('lists only purchases that are active in the current credit card invoice window', async () => {
     const { purchaseDate, closingDay, dueDay } = buildCurrentCardCycleConfig();
     const card = await createCreditCardAccount({

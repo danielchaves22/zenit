@@ -9,9 +9,22 @@ function isAccountValidationError(message?: string): boolean {
     return false;
   }
 
-  return ['Ja existe', 'Nao e possivel', 'Cartoes de credito'].some((fragment) =>
+  return ['Ja existe', 'Nao e possivel', 'Cartoes de credito', 'Conta pagadora'].some((fragment) =>
     message.includes(fragment)
   );
+}
+
+async function visibleAccount<T extends { creditCardPaymentAccountId?: number | null; companyId: number }>(
+  req: Request,
+  account: T
+) {
+  const payer = account.creditCardPaymentAccountId;
+  if (!payer) return account;
+  const { userId, role } = req.user;
+  const allowed = await UserFinancialAccountAccessService.checkUserAccountAccess(
+    userId, payer, role, account.companyId
+  );
+  return allowed ? account : { ...account, creditCardPaymentAccountId: null };
 }
 
 function isAccountDeleteConflict(message?: string): boolean {
@@ -57,6 +70,7 @@ export async function createAccount(req: Request, res: Response) {
       allowNegativeBalance,
       creditLimit,
       cardColor,
+      creditCardPaymentAccountId,
       statementClosingDay,
       statementDueDay
     } = req.body;
@@ -72,10 +86,11 @@ export async function createAccount(req: Request, res: Response) {
       allowNegativeBalance,
       creditLimit,
       cardColor,
+      creditCardPaymentAccountId,
       statementClosingDay,
       statementDueDay,
       companyId
-    });
+    }, req.user);
 
     return res.status(201).json(account);
   } catch (error: any) {
@@ -140,7 +155,7 @@ export async function getAccountById(req: Request, res: Response) {
       return res.status(403).json({ error: 'Acesso negado' });
     }
 
-    return res.status(200).json(account);
+    return res.status(200).json(await visibleAccount(req, account));
   } catch (error) {
     logger.error('Erro ao buscar conta financeira:', error);
     return res.status(500).json({
@@ -177,6 +192,7 @@ export async function updateAccount(req: Request, res: Response) {
       allowNegativeBalance,
       creditLimit,
       cardColor,
+      creditCardPaymentAccountId,
       statementClosingDay,
       statementDueDay
     } = req.body;
@@ -192,11 +208,12 @@ export async function updateAccount(req: Request, res: Response) {
       allowNegativeBalance,
       creditLimit,
       cardColor,
+      creditCardPaymentAccountId,
       statementClosingDay,
       statementDueDay
-    });
+    }, req.user);
 
-    return res.status(200).json(updatedAccount);
+    return res.status(200).json(await visibleAccount(req, updatedAccount));
   } catch (error: any) {
     logger.error('Erro ao atualizar conta financeira:', error);
     return res.status(isAccountValidationError(error.message) ? 400 : 500).json({

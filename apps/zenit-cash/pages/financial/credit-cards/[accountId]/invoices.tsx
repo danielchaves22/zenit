@@ -32,6 +32,7 @@ import { Modal } from '@/components/ui/Modal';
 import { useToast } from '@/components/ui/ToastContext';
 import { useConfirmation } from '@/hooks/useConfirmation';
 import api from '@/lib/api';
+import { useCreditCardOpenFinance } from '@/hooks/useCreditCardOpenFinance';
 import { buildCreditCardInvoiceCsv } from '@/utils/creditCardCsv';
 import {
   FinancialBank,
@@ -109,6 +110,7 @@ interface CreditCardInvoiceListItem {
 interface CreditCardAccount {
   id: number;
   name: string;
+  creditCardPaymentAccountId?: number | null;
   balance: string;
   bank?: FinancialBank | null;
   bankName?: string | null;
@@ -474,6 +476,7 @@ function InvoicesPageInner() {
     () => getCreditCardReconciliationSourceType(card?.bank, card?.bankCode, card?.bankName),
     [card]
   );
+  const openFinance = useCreditCardOpenFinance(Boolean(card && !reconciliationSourceType));
   const sortedInvoices = useMemo(() => [...invoices].sort(compareInvoicesAscending), [invoices]);
   const firstUnpaidInvoice = useMemo(
     () => sortedInvoices.find((invoice) => invoice.status !== 'PAID') || null,
@@ -617,10 +620,6 @@ function InvoicesPageInner() {
       setCard(nextCard);
       setInvoices(nextInvoices);
       setPayerAccounts(nextPayerAccounts);
-      setPaymentData((prev) => ({
-        ...prev,
-        fromAccountId: prev.fromAccountId || nextPayerAccounts[0]?.id?.toString() || ''
-      }));
 
       if (preferredInvoiceReference) {
         const preferredInvoice = nextInvoices.find(
@@ -673,12 +672,17 @@ function InvoicesPageInner() {
   }
 
   function handleOpenPaymentModal() {
+    const preferredId = card?.creditCardPaymentAccountId;
+    const payer = preferredId
+      ? payerAccounts.find((account) => account.id === preferredId && ['CHECKING', 'SAVINGS'].includes(account.type))
+      : payerAccounts[0];
     const outstandingAmount = Math.max(
       0,
       Number(invoiceDetail?.outstandingAmount ?? invoiceDetail?.totalAmount ?? 0)
     );
     setPaymentData((current) => ({
       ...current,
+      fromAccountId: payer?.id.toString() || '',
       amount: outstandingAmount.toFixed(2),
       paymentDate: getTodayDateValue(),
       notes: ''
@@ -692,7 +696,7 @@ function InvoicesPageInner() {
       return;
     }
 
-    if (!paymentData.fromAccountId) {
+    if (!payerAccounts.some((account) => account.id === Number(paymentData.fromAccountId))) {
       addToast('Selecione a conta pagadora', 'error');
       return;
     }
@@ -1073,7 +1077,7 @@ function InvoicesPageInner() {
                 Nova Compra
               </Button>
             </Link>
-            {reconciliationSourceType && (
+            {(reconciliationSourceType || openFinance.linkFor(accountId)?.active) && (
               <Link href={`/financial/credit-cards/${accountId}/reconciliation`}>
                 <Button variant="outline" className="flex items-center gap-2">
                   <Scale size={16} />

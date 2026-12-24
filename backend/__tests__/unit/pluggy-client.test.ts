@@ -8,6 +8,8 @@ const account = {
   balance: 82.51, updatedAt: '2026-12-11T08:00:00Z'
 };
 const item = { id: account.itemId, status: 'UPDATED', connector: { name: 'Nubank', isOpenFinance: true } };
+const card = { ...account, id: 'card-1', type: 'CREDIT', subtype: 'CREDIT_CARD', number: '4321' };
+const bill = { id: 'bill-1', totalAmount: 199.73, totalAmountCurrencyCode: 'BRL', dueDate: '2026-12-15T00:00:00' };
 const charge = {
   id: 'tx-1', accountId: account.id, description: 'PADARIA', amount: -17.49,
   date: '2026-12-10T10:00:00Z', status: 'POSTED', currencyCode: 'BRL'
@@ -23,6 +25,12 @@ function answer(body: unknown, status = 200) {
 function allowAccount() {
   answer(access);
   answer(account);
+  answer(item);
+}
+
+function allowCard() {
+  answer(access);
+  answer(card);
   answer(item);
 }
 
@@ -196,5 +204,117 @@ describe('Pluggy Passport (simulado)', () => {
     await expect(client.getTransactions(account.id, '2026-12')).rejects.toThrow('inconsistentes');
     expect(http.mock.calls[4][0]).toMatch(/^https:\/\/api\.pluggy\.ai\/v2\/transactions\?accountId=account-1&/);
     expect(http).toHaveBeenCalledTimes(5);
+  });
+
+  describe('cartões de crédito', () => {
+    const purchase = {
+      ...charge, accountId: card.id, amount: 19.90, type: 'DEBIT',
+      creditCardMetadata: { billId: bill.id, installmentNumber: 3, totalInstallments: 5, purchaseDate: '2026-09-12' }
+    };
+    const selected = () => client.getCardStatement(card.id, item.id, b => b.id === bill.id);
+    const bills = (partial = {}) => answer({ page: 1, totalPages: 1, results: [{ ...bill, ...partial }] });
+
+    it('separa os cartões das contas bancárias, respeitando produto, subtipo e moeda', async () => {
+      for (const [product, expected] of [
+        ['CREDIT', [card.id]], ['BANK', [account.id]], ['ALL', [account.id, card.id]]
+      ] as const) {
+        answer(access);
+        answer(item);
+        answer({ page: 1, totalPages: 1, results: [
+          account, card, { ...card, id: 'loan', subtype: 'LOAN' }, { ...card, id: 'us', currencyCode: 'USD' }
+        ] });
+        expect((await client.listAccounts(product)).map(a => a.id)).toEqual(expected);
+        const url = new URL(String(http.mock.calls[http.mock.calls.length - 1][0]));
+        expect(url.searchParams.get('type')).toBe(product === 'ALL' ? null : product);
+      }
+    });
+
+    it('recusa trocar cartão por conta bancária ou por outra conexão', async () => {
+      for (const wrong of [account, { ...card, itemId: 'wrong' }, { ...card, currencyCode: 'USD' }]) {
+        answer(access);
+        answer({ ...wrong, id: card.id });
+        await expect(selected()).rejects.toThrow('permissões');
+      }
+      answer(access);
+      answer(card);
+      await expect(client.getBalance(card.id)).rejects.toThrow('permissões');
+      answer(access);
+      answer(card);
+      await expect(client.getTransactions(card.id, '2026-12')).rejects.toThrow('permissões');
+      expect(http).toHaveBeenCalledTimes(10);
+    });
+
+    it('pagina as faturas por conta, preserva o vencimento e mostra à parte os últimos 60 dias sem fatura', async () => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-12-20T01:00:00Z'));
+      try {
+        allowCard();
+        answer({ page: 1, totalPages: 2, total: 2, results: [{ ...bill, id: 'old', dueDate: '2026-11-15T00:00:00Z' }] });
+        answer({ page: 2, totalPages: 2, total: 2, results: [bill] });
+        const pending = { ...purchase, status: 'PENDING', creditCardMetadata: null };
+        answer({ next: null, results: [
+          purchase, pending, { ...pending, id: 'first', date: '2026-10-21' },
+          { ...pending, id: 'old', date: '2026-10-20' }, { ...pending, id: 'future', date: '2026-12-20' }
+        ] });
+        const overview = await client.getCardStatement(card.id, item.id);
+        expect(overview.bills).toEqual([
+          { id: bill.id, dueDate: '2026-12-15', totalAmount: '199.73' },
+          { id: 'old', dueDate: '2026-11-15', totalAmount: '199.73' }
+        ]);
+        expect(overview.movements.map(r => r.id)).toEqual([pending.id, 'first']);
+        expect(http.mock.calls[4][0]).toBe(base + '/bills?accountId=card-1&page=2&pageSize=500');
+        expect(http.mock.calls[5][0]).toBe(base + '/v2/transactions?accountId=card-1&dateFrom=2026-10-21&dateTo=2026-12-20');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('pagina por cursor e usa somente o billId efetivado, inclusive parcelas antigas e créditos', async () => {
+      allowCard();
+      bills();
+      answer({ next: '?accountId=card-1&after=abc%2B%2F%3D', results: [
+        { ...purchase, id: 'antiga', date: '2026-09-12' },
+        { ...purchase, id: 'sem-fatura', creditCardMetadata: null },
+        { ...purchase, id: 'outra', creditCardMetadata: { billId: 'outra' } },
+        { ...purchase, id: 'pendente', status: 'PENDING' }
+      ] });
+      answer({ next: null, results: [
+        { ...purchase, id: 'pgto', amount: -180.20, type: 'CREDIT', operationType: 'PAGAMENTO_FATURA' },
+        { ...purchase, id: 'internacional', amount: 1.00, currencyCode: 'USD', amountInAccountCurrency: 5.32 }
+      ] });
+      const { movements } = await selected();
+      expect(movements).toEqual([
+        expect.objectContaining({ id: 'antiga', amount: '19.90', installmentNumber: 3, totalInstallments: 5,
+          status: 'POSTED', type: 'DEBIT', purchaseDate: '2026-09-12', billId: bill.id }),
+        expect.objectContaining({ id: 'pgto', type: 'CREDIT', amount: '-180.20', operationType: 'PAGAMENTO_FATURA' }),
+        expect.objectContaining({ id: 'internacional', amount: '5.32' })
+      ]);
+      expect(http.mock.calls[5][0]).toBe(base + '/v2/transactions?accountId=card-1&after=abc%2B%2F%3D');
+    });
+
+    it('não lê movimentos se a seleção não existir nas faturas atuais', async () => {
+      allowCard();
+      bills({ id: 'other' });
+      const result = await selected();
+      expect(result.selected).toBeUndefined();
+      expect(result.movements).toHaveLength(0);
+      expect(http).toHaveBeenCalledTimes(4);
+    });
+
+    it.each([{ totalAmountCurrencyCode: 'USD' }, { dueDate: '2026-02-31' }, { accountId: 'other' }])(
+      'rejeita faturas inconsistentes (%j)', async partial => {
+        allowCard();
+        bills(partial);
+        await expect(selected()).rejects.toThrow('inconsistentes');
+      }
+    );
+
+    it.each([{ currencyCode: 'USD' }, { accountId: 'other' }, { id: purchase.id }])(
+      'interrompe a leitura em caso de moeda sem conversão, conta incompatível ou duplicata (%j)', async partial => {
+        allowCard();
+        bills();
+        answer({ next: null, results: [purchase, { ...purchase, id: 'outro', ...partial }] });
+        await expect(selected()).rejects.toThrow(PluggyError);
+      }
+    );
   });
 });

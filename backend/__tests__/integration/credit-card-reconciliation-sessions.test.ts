@@ -17,6 +17,8 @@ import CreditCardStatementReconciliationService from '../../src/services/credit-
 import BankReconciliationService from '../../src/services/bank-reconciliation.service';
 import { normalizeDescription } from '../../src/services/bank-statement-parser';
 import { creditCardOfx } from '../fixtures/credit-card-ofx';
+import * as cardApi from '../../src/services/open-finance-card';
+import { hash } from '../../src/services/bank-statement-parser';
 
 jest.mock('../../src/services/cache.service', () => ({
   __esModule: true,
@@ -170,6 +172,114 @@ describe('Credit-card reconciliation persisted sessions', () => {
     await prisma.company.delete({ where: { id: companyId } });
     await prisma.user.delete({ where: { id: userId } });
     await prisma.$disconnect();
+  });
+
+  describe('Open Finance', () => {
+    const input = { sourceType: 'OPEN_FINANCE' as const, billKey: hash('bill'),
+      targetReferenceYear: 2026, targetReferenceMonth: 8 };
+    const purchase = {
+      id: 'purchase', providerId: null, type: 'DEBIT' as const, billId: 'bill', status: 'POSTED' as const,
+      date: '2026-08-02', purchaseDate: '2026-06-02', description: 'Loja', descriptionRaw: 'Loja * Cartao',
+      amount: '47.00', installmentNumber: 3, totalInstallments: 6, operationType: 'COMPRA',
+      merchant: null, balance: null, category: 'Shopping', categoryId: '123'
+    };
+    const bill = {
+      accountKey: hash('card'), linkId: 1, bill: { key: input.billKey, totalAmount: '47.00', dueDate: '2026-08-15' },
+      movements: [purchase, {
+        ...purchase, id: 'payment', type: 'CREDIT' as const, amount: '-30.00', description: 'Débito em conta',
+        operationType: 'PAGAMENTO', installmentNumber: null, totalInstallments: null
+      }]
+    };
+    const previous = { ...process.env };
+    beforeEach(async () => {
+      Object.assign(process.env, { PLUGGY_CLIENT_ID: 'test', PLUGGY_CLIENT_SECRET: 'test',
+        PLUGGY_USER_ID: String(userId), PLUGGY_COMPANY_ID: String(companyId) });
+      Object.assign(context, { role: 'ADMIN', appKey: 'ZENIT_CASH' });
+      await prisma.cashOpenFinanceConnection.create({ data: {
+        userId, companyId, itemId: 'test-item', bankName: 'Nubank'
+      } });
+      await prisma.cashOpenFinanceLink.create({ data: {
+        userId, companyId, itemId: 'test-item', accountId, bankName: 'Nubank', remoteAccountId: 'card',
+        accountSignature: hash(JSON.stringify(['CREDIT_CARD', 'GENERAL', null, 'NUBANK', null, null]))
+      } });
+      jest.spyOn(cardApi, 'readCardBill').mockResolvedValue(bill);
+    });
+    afterEach(async () => {
+      jest.restoreAllMocks();
+      for (const name of ['PLUGGY_CLIENT_ID', 'PLUGGY_CLIENT_SECRET', 'PLUGGY_USER_ID', 'PLUGGY_COMPANY_ID']) {
+        if (previous[name] === undefined) delete process.env[name];
+        else process.env[name] = previous[name];
+      }
+      await prisma.cashOpenFinanceLink.deleteMany({ where: { companyId } });
+      await prisma.cashOpenFinanceConnection.deleteMany({ where: { companyId } });
+    });
+
+    it('requires manual confirmation, preserves evidence and imports only the selected installment once', async () => {
+      const service = CreditCardReconciliationSessionService;
+      const started = await service.start(context, input);
+      const { id, revision } = started.session;
+      const item = started.preview.items.find(row => row.kind === 'INSTALLMENT')!;
+      expect(item).toMatchObject({ amount: '47', installmentNumber: 3, totalInstallments: 6,
+        progress: { resolution: 'PENDING' }, openFinance: { category: 'Shopping' } });
+      expect(started.preview.items.find(row => row.kind === 'PAYMENT')).toMatchObject({
+        canImport: false, canImportAsCredit: false
+      });
+      expect(started.preview.valueComparison.file.reportedTotalAmount).toBe('47.00');
+      expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(0);
+      await expect(service.get({ ...context, userId: userId + 1 }, 2026, 8)).rejects.toMatchObject({ status: 403 });
+      await expect(service.analyzeValues(context, id, revision)).rejects.toMatchObject({ status: 403 });
+      const selection = [{ itemId: item.id, description: 'Material de escritório', categoryId }];
+      jest.mocked(cardApi.readCardBill).mockResolvedValueOnce({ ...bill, movements: [{ ...purchase, amount: '70.00' }] });
+      await expect(service.commit(context, id, revision, selection)).rejects.toMatchObject({ status: 409 });
+      expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(0);
+      const committed = await service.commit(context, id, revision, selection);
+      expect(committed.commitResult.summary.createdCount).toBe(1);
+      const records = await prisma.financialTransaction.findMany({ where: { companyId }, include: { creditCardDescriptionHistory: true } });
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ description: 'Material de escritório', installmentNumber: 3,
+        totalInstallments: 6, importSourceType: 'OPEN_FINANCE', openFinanceCardMovementKey: item.id,
+        creditCardDescriptionHistory: { sourceDescription: 'Loja', openFinance: { categoryId: '123' } } });
+      await expect(service.commit(context, id, revision, selection)).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+      const replay = await service.start(context, input);
+      expect(replay.session.id).toBe(id);
+      expect(replay.preview.items.find(row => row.id === item.id)?.progress.resolution).toBe('IMPORTED');
+      await service.reset(context, id, replay.session.revision);
+      const next = await service.start(context, input);
+      const manual = next.preview.items.find(row => row.id === item.id)!;
+      expect(manual).toMatchObject({ status: 'SIMILAR', operationalMatchState: 'UNCONFIRMED', progress: { resolution: 'PENDING' } });
+      const confirmed = await service.decide(context, next.session.id, manual.id, {
+        expectedRevision: next.session.revision, decision: 'CONFIRM_EXISTING', transactionIds: [records[0].id]
+      });
+      expect(confirmed.preview.items.find(row => row.id === item.id)?.progress.resolution).toBe('CONFIRMED_EXISTING');
+      expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(1);
+    });
+
+    it('keeps distinct charges of equal value and waits for a credit to be reviewed', async () => {
+      const service = CreditCardReconciliationSessionService;
+      const other = { ...purchase, id: 'purchase-2' };
+      const refund = { ...bill.movements[1], id: 'refund', description: 'Reembolso', operationType: 'ESTORNO' };
+      jest.mocked(cardApi.readCardBill).mockResolvedValue({ ...bill, movements: [purchase, other, refund] });
+      const { session, preview } = await service.start(context, input);
+      const charges = preview.items.filter(row => row.canImport);
+      const committed = await service.commit(context, session.id, session.revision,
+        charges.map(row => ({ itemId: row.id, description: 'Loja', categoryId })));
+      expect(committed.commitResult.summary.createdCount).toBe(2);
+      expect(committed.progress.pendingCount).toBe(1);
+      await expect(service.updateStatus(context, session.id, committed.session.revision, 'COMPLETED'))
+        .rejects.toThrow(/pendente/);
+    });
+
+    it('uses the due month and rejects a mismatched bill or a replaced link', async () => {
+      const service = CreditCardReconciliationSessionService;
+      await expect(service.start(context, { ...input, targetReferenceMonth: 7 })).rejects.toThrow(/vencimento/);
+      await prisma.financialAccount.update({ where: { id: accountId }, data: { statementClosingDay: 25 } });
+      const started = await service.start(context, { ...input, targetReferenceMonth: 7 });
+      const item = started.preview.items.find(row => row.kind === 'INSTALLMENT')!;
+      await prisma.cashOpenFinanceLink.update({ where: { accountId }, data: { remoteAccountId: 'another' } });
+      await expect(service.commit(context, started.session.id, started.session.revision,
+        [{ itemId: item.id, description: 'Teste', categoryId }])).rejects.toMatchObject({ status: 409 });
+      expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(0);
+    });
   });
 
   it('persists and resumes an OFX session, imports its purchase once and excludes its payment', async () => {

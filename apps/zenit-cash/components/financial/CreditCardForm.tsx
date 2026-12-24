@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import BankLogo from '@/components/financial/BankLogo';
 import BankSelect from '@/components/financial/BankSelect';
+import { CreditCardLinks, type CardLinkChange } from '@/components/financial/CreditCardLinks';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { ConfirmationModal } from '@/components/ui/ConfirmationModal';
@@ -20,6 +21,8 @@ import { useToast } from '@/components/ui/ToastContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { useConfirmation } from '@/hooks/useConfirmation';
 import api from '@/lib/api';
+import { getErrorMessage } from '@/lib/http-error';
+import { openFinanceAccountPath } from '@/lib/open-finance';
 import {
   FinancialBank,
   findBankByLegacyFields,
@@ -43,6 +46,7 @@ interface CreditCardAccount {
   bankCode?: string | null;
   accountNumber?: string | null;
   creditLimit?: string | null;
+  creditCardPaymentAccountId?: number | null;
   cardColor?: string | null;
   statementClosingDay?: number | null;
   statementDueDay?: number | null;
@@ -92,8 +96,8 @@ function formatCurrency(value: string | number) {
 }
 
 export default function CreditCardForm({
-  mode,
-  cardId,
+  mode: initialMode,
+  cardId: initialCardId,
   onSuccess,
   onCancel
 }: CreditCardFormProps) {
@@ -101,6 +105,11 @@ export default function CreditCardForm({
   const { addToast } = useToast();
   const { isCompanyOwner } = useAuth();
   const confirmation = useConfirmation();
+  const [createdId, setCreatedId] = useState<string>();
+  const mode = createdId ? 'edit' : initialMode;
+  const cardId = createdId || initialCardId;
+  const [linkChange, setLinkChange] = useState<CardLinkChange>(null);
+  const [lookingUp, setLookingUp] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -116,6 +125,7 @@ export default function CreditCardForm({
     name: '',
     bankId: '',
     accountNumber: '',
+    creditCardPaymentAccountId: '',
     creditLimit: '',
     cardColor: DEFAULT_CREDIT_CARD_COLOR,
     statementClosingDay: '',
@@ -134,6 +144,8 @@ export default function CreditCardForm({
 
   async function initializeForm() {
     setLoading(true);
+    setLinkChange(null);
+    setLookingUp(false);
 
     try {
       const requests: Promise<any>[] = [api.get('/financial/banks')];
@@ -169,6 +181,7 @@ export default function CreditCardForm({
           name: card.name,
           bankId: matchedBank ? String(matchedBank.id) : '',
           accountNumber: card.accountNumber || '',
+          creditCardPaymentAccountId: card.creditCardPaymentAccountId?.toString() || '',
           creditLimit: card.creditLimit || '',
           cardColor: normalizeHexColor(card.cardColor),
           statementClosingDay: card.statementClosingDay?.toString() || '',
@@ -265,6 +278,7 @@ export default function CreditCardForm({
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
+    if (saving || lookingUp || resetExecuting) return;
 
     if (!formData.name.trim()) {
       addToast('Nome do cartao e obrigatorio', 'error');
@@ -289,6 +303,7 @@ export default function CreditCardForm({
     setSaving(true);
 
     try {
+      const paymentAccountId = Number(formData.creditCardPaymentAccountId) || null;
       const payload = {
         name: formData.name.trim(),
         type: 'CREDIT_CARD',
@@ -296,6 +311,9 @@ export default function CreditCardForm({
         bankName: null,
         bankCode: null,
         accountNumber: formData.accountNumber.trim() || null,
+        ...(paymentAccountId === (existingCard?.creditCardPaymentAccountId ?? null)
+          ? {}
+          : { creditCardPaymentAccountId: paymentAccountId }),
         isActive: formData.isActive,
         allowNegativeBalance: true,
         creditLimit: parseFloat(formData.creditLimit),
@@ -304,16 +322,23 @@ export default function CreditCardForm({
         statementDueDay: Number(formData.statementDueDay)
       };
 
-      if (mode === 'create') {
-        await api.post('/financial/accounts', {
-          ...payload,
-          initialBalance: '0.00'
-        });
-        addToast('Cartao criado com sucesso', 'success');
-      } else {
-        await api.put(`/financial/accounts/${cardId}`, payload);
-        addToast('Cartao atualizado com sucesso', 'success');
+      const { data: saved } = mode === 'create'
+        ? await api.post<CreditCardAccount>('/financial/accounts', { ...payload, initialBalance: '0.00' })
+        : await api.put<CreditCardAccount>(`/financial/accounts/${cardId}`, payload);
+      if (linkChange) {
+        const linkPath = `${openFinanceAccountPath(saved.id)}/link`;
+        try {
+          if (linkChange === 'unlink') await api.delete(linkPath);
+          else await api.post(linkPath, linkChange);
+        } catch (error) {
+          // The Cash account already exists. Retry in edit mode, never create another copy.
+          addToast(`Cartão salvo. Não foi possível atualizar o vínculo do Open Finance. ${getErrorMessage(error, 'Tente novamente.')}`, 'error');
+          if (mode === 'create') setCreatedId(String(saved.id));
+          else await initializeForm();
+          return;
+        }
       }
+      addToast(mode === 'create' ? 'Cartão criado com sucesso' : 'Cartão atualizado com sucesso', 'success');
 
       if (onSuccess) {
         onSuccess();
@@ -338,11 +363,11 @@ export default function CreditCardForm({
     resetAcknowledged &&
     resetConfirmationText === 'RESETAR' &&
     !resetExecuting;
-  const actionDisabled = saving || resetExecuting;
+  const actionDisabled = saving || resetExecuting || lookingUp;
 
   return (
     <>
-      <div className="mb-6 flex items-center justify-between">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <Button
             variant="outline"
@@ -358,7 +383,7 @@ export default function CreditCardForm({
           </h1>
         </div>
 
-        <div className="flex gap-3">
+        <div className="flex flex-wrap gap-3">
           <Button
             type="button"
             variant="outline"
@@ -373,7 +398,7 @@ export default function CreditCardForm({
             type="submit"
             form="credit-card-form"
             variant="accent"
-            disabled={actionDisabled}
+            disabled={actionDisabled || loading}
             className="flex items-center gap-2"
           >
             <Save size={16} />
@@ -388,7 +413,7 @@ export default function CreditCardForm({
         </Card>
       ) : (
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.7fr)_360px]">
-          <div className="space-y-6">
+          <div className="min-w-0 space-y-6">
             <Card>
               <form id="credit-card-form" onSubmit={handleSubmit} className="space-y-6">
                 <div className="rounded-xl border border-tone-purple/25 bg-tone-purple-soft p-4">
@@ -475,6 +500,18 @@ export default function CreditCardForm({
                   </div>
                 </div>
 
+                <CreditCardLinks
+                  cardId={existingCard?.id}
+                  issuer={selectedBank?.name}
+                  isActive={formData.isActive}
+                  paymentAccountId={formData.creditCardPaymentAccountId}
+                  onPaymentAccountChange={(id) => setFormData(current => ({ ...current, creditCardPaymentAccountId: id }))}
+                  change={linkChange}
+                  onChange={setLinkChange}
+                  disabled={actionDisabled}
+                  onLookup={setLookingUp}
+                />
+
                 <div>
                   <label className="mb-1 block text-sm font-medium text-text-muted">Cor do cartao</label>
                   <div className="flex items-center gap-2">
@@ -510,9 +547,10 @@ export default function CreditCardForm({
                     id="credit-card-is-active"
                     type="checkbox"
                     checked={formData.isActive}
-                    onChange={(event) =>
-                      setFormData({ ...formData, isActive: event.target.checked })
-                    }
+                    onChange={(event) => {
+                      if (!event.target.checked && linkChange !== 'unlink') setLinkChange(null);
+                      setFormData({ ...formData, isActive: event.target.checked });
+                    }}
                     className="h-4 w-4 rounded border-border bg-background text-accent focus:ring-accent"
                     disabled={actionDisabled}
                   />

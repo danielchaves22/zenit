@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import type { FinancialTransaction, FinancialTransactionImportSourceType, Prisma } from '@prisma/client';
+import { Prisma, type FinancialTransaction, type FinancialTransactionImportSourceType } from '@prisma/client';
 import prisma from '../lib/prisma';
 
 export interface CreditCardDescriptionHistoryOption {
@@ -11,6 +11,7 @@ export interface CreditCardDescriptionHistoryOption {
 }
 
 interface StatementItem {
+  openFinance?: { category: string | null; categoryId: string | null; descriptionRaw: string | null; merchant: string | null; operationType: string | null };
   id: string;
   kind: string;
   direction: string;
@@ -37,7 +38,7 @@ export async function recordCreditCardDescriptionHistory(
   tx: Prisma.TransactionClient,
   sourceType: FinancialTransactionImportSourceType,
   itemId: number,
-  item: Pick<StatementItem, 'kind' | 'direction' | 'sourceDescription'>,
+  item: Pick<StatementItem, 'kind' | 'direction' | 'sourceDescription' | 'openFinance'>,
   transaction: Pick<FinancialTransaction,
     'id' | 'fromAccountId' | 'toAccountId' | 'creditCardInvoiceId' | 'amount' | 'date' | 'installmentNumber' | 'totalInstallments'>,
   confirmedAt: Date
@@ -49,6 +50,7 @@ export async function recordCreditCardDescriptionHistory(
   }
 
   const evidence = {
+    openFinance: item.openFinance ?? Prisma.DbNull,
     itemId,
     accountId,
     sourceType,

@@ -256,6 +256,28 @@ describe('CreditCardPurchasesPage', () => {
     expect(screen.queryByText('Compra a Vista')).not.toBeInTheDocument()
   })
 
+  it('shows only the imported installment without assuming a purchase total or remaining schedule', async () => {
+    const user = userEvent.setup()
+    purchasesResponse = [
+      buildPurchase({
+        isIndividualInstallment: true,
+        installmentCount: 1,
+        totalAmount: '100.00',
+        installments: [{ ...buildPurchase().installments[0], installmentNumber: 3, totalInstallments: 6 }]
+      })
+    ]
+
+    render(<CreditCardPurchasesPage />)
+
+    expect(await screen.findByText('Parcela 3/6 · Open Finance')).toBeInTheDocument()
+    expect(screen.getByText('6x')).toBeInTheDocument()
+    expect(screen.getAllByText('—')).toHaveLength(3)
+    expect(screen.queryByText(/restante/)).not.toBeInTheDocument()
+    await user.click(screen.getByTitle('Mostrar parcelas'))
+    expect(screen.getByText(/Valor importado/)).toBeInTheDocument()
+    expect(screen.getByText('3/6')).toBeInTheDocument()
+  })
+
   it('keeps purchase notes hidden while the row is collapsed', async () => {
     purchasesResponse = [
       buildPurchase({

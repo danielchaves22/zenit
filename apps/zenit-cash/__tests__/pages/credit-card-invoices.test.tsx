@@ -261,13 +261,16 @@ describe('CreditCardInvoicesPage', () => {
   it('registra pagamento sem encerrar a fatura aberta', async () => {
     const user = userEvent.setup()
     vi.mocked(api.get).mockImplementation((url: string) => {
-      if (url === '/financial/credit-cards') return Promise.resolve({ data: [card] })
+      if (url === '/financial/credit-cards') return Promise.resolve({ data: [{ ...card, creditCardPaymentAccountId: 10 }] })
       if (url === '/financial/credit-cards/1/invoices?includePaid=false') {
         return Promise.resolve({ data: [invoice] })
       }
       if (url === '/financial/accounts') {
         return Promise.resolve({
-          data: [{ id: 9, name: 'Conta pagadora', type: 'CHECKING', isActive: true }]
+          data: [
+            { id: 9, name: 'Conta pagadora', type: 'CHECKING', isActive: true },
+            { id: 10, name: 'Conta padrão', type: 'SAVINGS', isActive: true }
+          ]
         })
       }
       if (url === '/financial/credit-card-invoices/101') {
@@ -288,6 +291,7 @@ describe('CreditCardInvoicesPage', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Registrar pagamento' }))
     const dialog = screen.getByRole('dialog', { name: 'Registrar pagamento' })
+    expect(within(dialog).getByLabelText('Conta pagadora')).toHaveValue('10')
     await user.selectOptions(within(dialog).getByLabelText('Conta pagadora'), '9')
     await user.click(within(dialog).getByRole('button', { name: 'Registrar pagamento' }))
 

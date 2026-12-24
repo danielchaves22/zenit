@@ -22,6 +22,10 @@ import CreditCardStatementReconciliationService, {
 import FinancialTransactionService from './financial-transaction.service';
 import CreditCardReconciliationValueAnalysisService from './credit-card-reconciliation-value-analysis.service';
 import { recordCreditCardDescriptionHistory } from './credit-card-reconciliation-history.service';
+import { OpenFinanceError } from './open-finance-access';
+import {
+  checkSessionOwner, fetchCardSnapshot, validateCardLink, verifyCardSnapshot
+} from './credit-card-open-finance-snapshot';
 
 const PARSER_VERSION = 2;
 const ACTIVE_MUTATION_TTL_MS = 10 * 60 * 1000;
@@ -30,6 +34,8 @@ export type CreditCardReconciliationSessionContext = {
   accountId: number;
   companyId: number;
   userId: number;
+  role?: string;
+  appKey?: string | null;
 };
 
 export type CreditCardReconciliationSessionErrorCode =
@@ -66,15 +72,15 @@ export class CreditCardReconciliationSessionError extends Error {
 }
 
 type StartSessionInput = {
-  sourceType: CreditCardReconciliationSourceType;
   targetReferenceYear: number;
   targetReferenceMonth: number;
-  fileBase64: string;
-  fileName: string;
   replace?: boolean;
   expectedSessionId?: number;
   expectedRevision?: number;
-};
+} & (
+  | { sourceType: Exclude<CreditCardReconciliationSourceType, 'OPEN_FINANCE'>; fileBase64: string; fileName: string }
+  | { sourceType: 'OPEN_FINANCE'; billKey: string }
+);
 
 type CommitSelection = {
   itemId: string;
@@ -332,6 +338,7 @@ function buildInitialItemRecords(
   preview: ReconciliationPreviewResult,
   userId: number
 ) {
+  if (preview.statement.sourceType === 'OPEN_FINANCE') return buildPersistedItemRecords(preview);
   const resolvedAt = new Date();
   const matchKeyUsage = buildMatchKeyUsage(preview.items);
 
@@ -543,6 +550,7 @@ async function loadScopedSession(
     );
   }
 
+  checkSessionOwner(context, session);
   return session;
 }
 
@@ -740,7 +748,7 @@ async function loadWorkspaceSession(
   context: CreditCardReconciliationSessionContext,
   sessionId: number
 ) {
-  return tx.creditCardReconciliationSession.findFirst({
+  const session = await tx.creditCardReconciliationSession.findFirst({
     where: {
       id: sessionId,
       accountId: context.accountId,
@@ -797,6 +805,8 @@ async function loadWorkspaceSession(
       }
     }
   });
+  checkSessionOwner(context, session);
+  return session;
 }
 
 async function lockPreviewEvidenceRows(
@@ -1043,6 +1053,7 @@ function hasStableFinancialIdentity(link: any) {
 }
 
 function getAutomaticExistingCandidates(preview: ReconciliationPreviewResult) {
+  if (preview.statement.sourceType === 'OPEN_FINANCE') return [];
   const matchKeyUsage = buildMatchKeyUsage(preview.items);
 
   return preview.items.flatMap((item) => {
@@ -1488,6 +1499,7 @@ function buildCommitOverrideEligibility(
       fingerprint: buildCommitOverrideFingerprint(raw, projected),
       forceImport:
         action === 'IMPORT' &&
+        rawPreview.statement.sourceType !== 'OPEN_FINANCE' &&
         projected.canImport &&
         projected.status !== 'OK' &&
         rawWouldBeRejectedAsDuplicate,
@@ -1758,8 +1770,6 @@ export default class CreditCardReconciliationSessionService {
     context: CreditCardReconciliationSessionContext,
     input: StartSessionInput
   ) {
-    const fileData = decodeFile(input.fileBase64);
-    const fileHash = sha256(fileData);
     const preflight = await prisma.$transaction(async (tx) => {
       await ensureCreditCardAccount(tx, context, true);
       await ensureTargetInvoiceIsNotPaid(
@@ -1779,13 +1789,20 @@ export default class CreditCardReconciliationSessionService {
       });
     });
 
+    checkSessionOwner(context, preflight);
+    const { fileData, fileName, openFinanceAccountKey, openFinanceBillKey } =
+      input.sourceType === 'OPEN_FINANCE'
+        ? await fetchCardSnapshot(context, input.billKey)
+        : { fileData: decodeFile(input.fileBase64), fileName: input.fileName,
+            openFinanceAccountKey: null, openFinanceBillKey: null };
+    const fileHash = sha256(fileData);
     if (preflight?.fileHash === fileHash && preflight.sourceType === input.sourceType) {
       return buildWorkspace(context, preflight.id);
     }
 
     if (preflight && !input.replace) {
       throw new CreditCardReconciliationSessionError(
-        'Ja existe outro arquivo nesta conciliacao. Confirme a substituicao para continuar.',
+        'Já existe uma conciliação nesta fatura. Confirme a substituição para continuar.',
         'SESSION_FILE_CONFLICT',
         409,
         { currentRevision: preflight.revision, currentSessionId: preflight.id }
@@ -1811,7 +1828,7 @@ export default class CreditCardReconciliationSessionService {
       targetReferenceYear: input.targetReferenceYear,
       targetReferenceMonth: input.targetReferenceMonth,
       fileBase64: fileData.toString('base64'),
-      fileName: input.fileName
+      fileName
     });
     const categorySuggestionsByItemId = Object.fromEntries(
       preview.items.map((item) => [item.id, item.categorySuggestion])
@@ -1824,7 +1841,7 @@ export default class CreditCardReconciliationSessionService {
         targetReferenceYear: input.targetReferenceYear,
         targetReferenceMonth: input.targetReferenceMonth,
         fileBase64: fileData.toString('base64'),
-        fileName: input.fileName,
+        fileName,
         categorySuggestionsByItemId,
         existingTx: tx
       });
@@ -1836,6 +1853,7 @@ export default class CreditCardReconciliationSessionService {
           referenceYear: input.targetReferenceYear,
           referenceMonth: input.targetReferenceMonth
         });
+        if (openFinanceAccountKey) await validateCardLink(context, tx, openFinanceAccountKey);
 
         const current = await tx.creditCardReconciliationSession.findUnique({
           where: {
@@ -1847,6 +1865,7 @@ export default class CreditCardReconciliationSessionService {
           }
         });
 
+        checkSessionOwner(context, current);
         if (!current) {
           const lockedPreview = await rebuildPreviewUnderLock(tx);
           const itemRecords = buildInitialItemRecords(lockedPreview, context.userId);
@@ -1856,8 +1875,10 @@ export default class CreditCardReconciliationSessionService {
               referenceYear: input.targetReferenceYear,
               referenceMonth: input.targetReferenceMonth,
               sourceType: input.sourceType as FinancialTransactionImportSourceType,
+              openFinanceAccountKey,
+              openFinanceBillKey,
               fileHash,
-              fileName: input.fileName,
+              fileName,
               fileData,
               statementSnapshot: asJson(lockedPreview.statement),
               parserVersion: PARSER_VERSION,
@@ -1873,7 +1894,7 @@ export default class CreditCardReconciliationSessionService {
               sessionId: created.id,
               userId: context.userId,
               action: 'START',
-              details: asJson({ fileHash, fileName: input.fileName, itemCount: itemRecords.length })
+              details: asJson({ fileHash, fileName, itemCount: itemRecords.length })
             }
           });
           await createAutomaticResolutionEvents(
@@ -1936,8 +1957,11 @@ export default class CreditCardReconciliationSessionService {
           where: revisionCasWhere(current.id, current.revision),
           data: {
             sourceType: input.sourceType as FinancialTransactionImportSourceType,
+            openFinanceAccountKey,
+            openFinanceBillKey,
+            ...(openFinanceAccountKey && { createdBy: context.userId }),
             fileHash,
-            fileName: input.fileName,
+            fileName,
             fileData,
             statementSnapshot: asJson(lockedPreview.statement),
             parserVersion: PARSER_VERSION,
@@ -1968,7 +1992,7 @@ export default class CreditCardReconciliationSessionService {
             details: asJson({
               previousFileHash: current.fileHash,
               fileHash,
-              fileName: input.fileName,
+              fileName,
               itemCount: itemRecords.length
             })
           }
@@ -2068,6 +2092,9 @@ export default class CreditCardReconciliationSessionService {
     }
     assertExpectedRevision(workspace.session, expectedRevision);
 
+    if (workspace.session.sourceType === 'OPEN_FINANCE') {
+      throw new OpenFinanceError('O parecer externo de IA não está disponível para dados do Open Finance.', 403);
+    }
     const analysis = await CreditCardReconciliationValueAnalysisService.analyze({
       companyId: context.companyId,
       comparison: workspace.preview.valueComparison
@@ -2186,9 +2213,11 @@ export default class CreditCardReconciliationSessionService {
 
     let result: ReconciliationCommitResult;
     try {
+      await verifyCardSnapshot(context, claimed);
       result = await prisma.$transaction(async (tx) => {
         const current = await loadScopedSession(tx, context, sessionId);
         await lockMutationTarget(tx, context, current);
+        if (current.openFinanceAccountKey) await validateCardLink(context, tx, current.openFinanceAccountKey);
         if (
           current.activeMutationToken !== mutationToken ||
           current.revision !== claimed.claimedRevision
@@ -2409,6 +2438,13 @@ export default class CreditCardReconciliationSessionService {
             }
 
             const anchorTransaction = anchorTransactions[0]!;
+            if (session.sourceType === 'OPEN_FINANCE' && itemResult.status === 'CREATED') {
+              // A session may be replaced or reset. The movement identity survives on the actual entry.
+              await tx.financialTransaction.update({
+                where: { id: anchorTransaction.id },
+                data: { openFinanceCardMovementKey: persistedItem.sourceItemId }
+              });
+            }
             await tx.creditCardReconciliationItemTransaction.create({
               data: {
                 itemId: persistedItem.id,
@@ -2467,7 +2503,12 @@ export default class CreditCardReconciliationSessionService {
       maxWait: 10000
     });
     } catch (error) {
-      await clearMutationToken(sessionId, mutationToken, error);
+      await clearMutationToken(sessionId, mutationToken, claimed.sourceType === 'OPEN_FINANCE'
+        ? new Error('Não foi possível confirmar a seleção do Open Finance.')
+        : error);
+      if (claimed.sourceType === 'OPEN_FINANCE' && isPrismaUniqueError(error)) {
+        throw new OpenFinanceError('Um lançamento já foi importado. Confira a correspondência na fatura.', 409);
+      }
       throw error;
     }
 
@@ -2494,6 +2535,9 @@ export default class CreditCardReconciliationSessionService {
     await prisma.$transaction(async (tx) => {
       const session = await loadScopedSession(tx, context, sessionId);
       await lockMutationTarget(tx, context, session);
+      if (session.openFinanceAccountKey && input.decision === 'CONFIRM_EXISTING') {
+        await validateCardLink(context, tx, session.openFinanceAccountKey);
+      }
       assertExpectedRevision(session, input.expectedRevision);
       assertNoLiveMutation(session);
       if (session.status !== CreditCardReconciliationSessionStatus.OPEN) {
@@ -2566,6 +2610,9 @@ export default class CreditCardReconciliationSessionService {
       if (input.decision === 'CONFIRM_EXISTING') {
         const transactionIds = Array.from(new Set(input.transactionIds || []));
         const snapshot = item.snapshot as unknown as ReconciliationPreviewItem;
+        if (session.sourceType === 'OPEN_FINANCE' && !snapshot.canImport && !snapshot.canImportAsCredit) {
+          throw new OpenFinanceError('Este lançamento é apenas informativo.', 409);
+        }
         const accountAndTypeWhere = snapshot.direction === 'CREDIT'
           ? {
               toAccountId: context.accountId,
@@ -2581,6 +2628,9 @@ export default class CreditCardReconciliationSessionService {
             id: { in: transactionIds },
             companyId: context.companyId,
             ...accountAndTypeWhere,
+            ...(session.sourceType === 'OPEN_FINANCE' && {
+              OR: [{ openFinanceCardMovementKey: null }, { openFinanceCardMovementKey: item.sourceItemId }]
+            }),
             status: { not: TransactionStatus.CANCELED },
             archivedAt: null,
             isExternalCreditCardSettlement: false,
@@ -2736,8 +2786,8 @@ export default class CreditCardReconciliationSessionService {
           select: { resolution: true, snapshot: true }
         });
         const unresolvedImportable = items.filter((item) => {
-          const snapshot = item.snapshot as { canImport?: boolean } | null;
-          return snapshot?.canImport !== false &&
+          const snapshot = item.snapshot as { canImport?: boolean; canImportAsCredit?: boolean } | null;
+          return (snapshot?.canImport !== false || snapshot.canImportAsCredit) &&
             item.resolution === CreditCardReconciliationItemResolution.PENDING;
         });
         if (unresolvedImportable.length > 0) {

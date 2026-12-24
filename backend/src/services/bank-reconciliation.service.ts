@@ -9,7 +9,8 @@ import { suggestBankMatchByAi } from './bank-reconciliation-ai.service';
 import { buildOperationalTransactionWhere } from '../utils/financial-transaction-query';
 import { BankMatchingStrategy, GUIDED_BANK_RULE_VERSION, diagnoseBankCandidates, guidedBankCandidates, refineGuidedBankCandidates } from './bank-reconciliation-guided';
 import { bankReconciliationDiagnostics } from './bank-reconciliation-diagnostics';
-import { loadReconciliationDescriptionSuggestions } from './reconciliation-description-suggestion.service';
+import { activeLink } from './open-finance-access';
+import { loadReconciliationDescriptionSuggestions, openFinanceSuggestion } from './reconciliation-description-suggestion.service';
 
 type Db = Prisma.TransactionClient;
 export interface BankContext { accountId: number; companyId: number; userId: number; role: string }
@@ -28,6 +29,7 @@ const transactionSelect = {
   id: true, description: true, amount: true, date: true, dueDate: true, effectiveDate: true,
   type: true, status: true, fromAccountId: true, toAccountId: true, updatedAt: true
 } satisfies Prisma.FinancialTransactionSelect;
+const sourceInclude = { openFinance: { select: { descriptionRaw: true, category: true, merchant: true } } } as const;
 const importSelect = { id: true, fileName: true, bank: true, format: true, bankAccount: true, metadata: true, createdAt: true } satisfies Prisma.BankStatementImportSelect;
 const json = (value: unknown) => JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 
@@ -116,16 +118,55 @@ async function checkStatementAccount(context: BankContext, account: Awaited<Retu
   const bankCode = Number(account.bankCode || account.bank?.code);
   const sourceCode = statement.bank === 'NUBANK' ? 260 : 237;
   if (bankCode && bankCode !== sourceCode) throw new Error('O banco do extrato difere do banco cadastrado nesta conta.');
+  const linked = await tx.cashOpenFinanceLink.findUnique({ where: { accountId: context.accountId }, select: { bankCode: true } });
+  if (linked?.bankCode && Number(linked.bankCode) !== sourceCode) throw new Error('O banco do extrato difere do banco vinculado por Open Finance.');
   if (account.accountNumber && statement.accountNumber && accountCore(account.accountNumber) !== accountCore(statement.accountNumber)) throw new Error('O número da conta do extrato difere do cadastro.');
   const previousBank = await tx.bankStatementImport.findFirst({ where: { accountId: context.accountId }, select: { bank: true } });
   const previous = await tx.bankStatementImport.findFirst({ where: { accountId: context.accountId, bankAccount: { not: null } }, select: { bankAccount: true } });
   if ((previousBank && previousBank.bank !== statement.bank) || (previous?.bankAccount && statement.accountNumber && accountCore(previous.bankAccount) !== accountCore(statement.accountNumber))) throw new Error('Este extrato pertence a outra conta bancária que a importada anteriormente.');
 }
 
+// A user can alternate between manual files and the Passport. Only a common bank
+// identifier is strong enough to reuse an API item without another confirmation.
+async function checkApiOverlap(db: Db, accountId: number, statement: BankStatement) {
+  const rows = statement.movements;
+  const existing = await db.bankStatementItem.findMany({
+    where: { accountId, identityKey: { startsWith: 'OF:' }, OR: [
+      { date: { in: rows.map(row => new Date(row.date)) } },
+      { externalId: { in: rows.flatMap(row => row.externalId ? [row.externalId] : []) } }
+    ] },
+    select: { identityKey: true, externalId: true, amount: true, date: true, description: true },
+    orderBy: { id: 'asc' }
+  });
+  if (!existing.length) return null;
+  const byExternal = new Map(existing.filter(i => i.externalId).map(i => [i.externalId, i]));
+  const byValue = new Map(existing.map(i => [day(i.date) + '/' + i.amount.toFixed(2), i]));
+  const conflicts: string[] = [];
+  const known = new Set((await db.bankStatementItem.findMany({
+    where: { accountId, identityKey: { in: rows.map(r => r.identityKey) } }, select: { identityKey: true }
+  })).map(item => item.identityKey));
+  for (const row of rows) {
+    if (known.has(row.identityKey)) continue;
+    const api = row.externalId && byExternal.get(row.externalId);
+    if (api) {
+      if (day(api.date) !== row.date || !api.amount.equals(row.amount)) throw new Error('O valor ou a data do arquivo diverge do Open Finance para o mesmo identificador.');
+      row.identityKey = api.identityKey;
+      continue;
+    }
+    const possible = byValue.get(row.date + '/' + row.amount);
+    if (possible) conflicts.push(`${row.date} · R$ ${row.amount.replace('.', ',')} · ${row.description.slice(0, 100)} (Open Finance: ${possible.description.slice(0, 100)})`);
+  }
+  return conflicts.length ? { token: hash(JSON.stringify([accountId, conflicts])), conflicts } : null;
+}
+
 export default class BankReconciliationService {
   static async suggestCreateDescription(context: BankContext, month: string, itemId: number) {
     await access(context);
     const [item] = await selectedItems(prisma, context.accountId, month, [itemId]);
+    if (item.identityKey.startsWith('OF:')) {
+      const suggestion = await openFinanceSuggestion(context.companyId, context.userId, itemId);
+      if (suggestion) return suggestion;
+    }
     const suggestions = await loadReconciliationDescriptionSuggestions({
       companyId: context.companyId,
       userId: context.userId,
@@ -143,17 +184,18 @@ export default class BankReconciliationService {
     const { account } = await access(context);
     const { statement } = decodeFile(fileBase64);
     await checkStatementAccount(context, account, statement);
+    const overlap = await checkApiOverlap(prisma, context.accountId, statement);
     const inside = statement.movements.filter(i => i.date.startsWith(month));
     const outside = statement.movements.filter(i => !i.date.startsWith(month));
     const existing = await prisma.bankStatementItem.count({ where: { accountId: context.accountId, identityKey: { in: statement.movements.map(i => i.identityKey) } } });
     const { movements, ...metadata } = statement;
-    return { ...metadata, total: movements.length, inMonth: inside.length, outsideCount: outside.length, existing,
+    return { ...metadata, ...(overlap && { overlap }), total: movements.length, inMonth: inside.length, outsideCount: outside.length, existing,
       credits: money(sumCents(inside.filter(i => cents(i.amount) > 0).map(i => cents(i.amount)))),
       debits: money(sumCents(inside.filter(i => cents(i.amount) < 0).map(i => cents(i.amount)))),
       sample: inside.slice(0, 10), outside: outside.slice(0, 20) };
   }
 
-  static async import(context: BankContext, month: string, fileBase64: string, fileName: string) {
+  static async import(context: BankContext, month: string, fileBase64: string, fileName: string, overlapToken?: string) {
     const { account } = await access(context);
     if (!account.isActive) throw new Error('Ative a conta antes de importar.');
     const { buffer, statement } = decodeFile(fileBase64);
@@ -161,6 +203,8 @@ export default class BankReconciliationService {
     return prisma.$transaction(async tx => {
       await lockAccount(tx, context.accountId, context.companyId);
       await checkStatementAccount(context, account, statement, tx);
+      const overlap = await checkApiOverlap(tx, context.accountId, statement);
+      if (overlap && overlap.token !== overlapToken) throw new Error('Confira na prévia os movimentos que podem já ter vindo do Open Finance.');
       const current = await session(tx, context.accountId, month);
       const previous = await tx.bankStatementImport.findUnique({ where: { accountId_fileHash: { accountId: context.accountId, fileHash: hash(buffer) } }, select: { id: true } });
       const stored = await tx.bankStatementItem.findMany({ where: { accountId: context.accountId, identityKey: { in: statement.movements.map(i => i.identityKey) } } });
@@ -171,7 +215,8 @@ export default class BankReconciliationService {
       const byNativeId = new Map(nativeRows.map(i => [i.externalId, i]));
       for (const row of statement.movements) {
         const old = byKey.get(row.identityKey) || (row.externalId ? byNativeId.get(row.externalId) : undefined);
-        if (old && (day(old.date) !== row.date || cents(old.amount) !== cents(row.amount) || old.normalizedDescription !== row.normalizedDescription)) {
+        if (old && (day(old.date) !== row.date || cents(old.amount) !== cents(row.amount)
+          || (!old.identityKey.startsWith('OF:') && old.normalizedDescription !== row.normalizedDescription))) {
           throw new Error('Um identificador já importado mudou de valor, data ou descrição. Confira o arquivo antes de continuar.');
         }
         if (old && !old.externalId && row.externalId) await tx.bankStatementItem.update({ where: { id: old.id }, data: { externalId: row.externalId } });
@@ -225,12 +270,13 @@ export default class BankReconciliationService {
   static async load(context: BankContext, month: string, page = 1, filter = 'ALL') {
     const { account, accountIds } = await access(context);
     const range = monthRange(month);
+    const link = await activeLink(context, account);
     const monthWhere = { accountId: context.accountId, date: range };
     const itemWhere = { ...monthWhere, ...(filter === 'PENDING' ? { activeGroupId: null, ignoredAt: null } : filter === 'CONFIRMED' ? { activeGroupId: { not: null } } : filter === 'IGNORED' ? { ignoredAt: { not: null } } : {}) };
     const transactionsWhere: Prisma.FinancialTransactionWhereInput = { AND: [transactionScope(context, accountIds), financialDateWhere(range)], status: 'COMPLETED' };
     const [current, items, total, pending, credits, debits, linked, unmatched, allUnmatched, imports, history, ignored] = await Promise.all([
       prisma.bankReconciliation.findUnique({ where: { accountId_month: { accountId: context.accountId, month } } }),
-      prisma.bankStatementItem.findMany({ where: itemWhere, orderBy: [{ date: 'asc' }, { id: 'asc' }], skip: (page - 1) * 50, take: 50 }),
+      prisma.bankStatementItem.findMany({ where: itemWhere, include: sourceInclude, orderBy: [{ date: 'asc' }, { id: 'asc' }], skip: (page - 1) * 50, take: 50 }),
       prisma.bankStatementItem.count({ where: itemWhere }),
       prisma.bankStatementItem.count({ where: { ...monthWhere, activeGroupId: null, ignoredAt: null } }),
       prisma.bankStatementItem.aggregate({ where: { ...monthWhere, amount: { gt: 0 } }, _sum: { amount: true }, _count: true }),
@@ -243,6 +289,7 @@ export default class BankReconciliationService {
       prisma.bankStatementItem.count({ where: { ...monthWhere, ignoredAt: { not: null } } })
     ]);
     return { account: { id: account.id, name: account.name, isActive: account.isActive }, month, session: current, items, page, pageSize: 50, total,
+      openFinance: link ? { bankName: link.bankName, maskedNumber: link.maskedNumber } : null,
       summary: { pending, confirmed: linked, ignored, total: credits._count + debits._count, credits: credits._sum.amount?.toFixed(2) || '0.00', debits: debits._sum.amount?.toFixed(2) || '0.00', unmatchedTransactions: allUnmatched, restrictedTransactions: allUnmatched - unmatched }, imports, history };
   }
 
@@ -251,11 +298,11 @@ export default class BankReconciliationService {
     return prisma.$transaction(async tx => {
       await lockAccount(tx, context.accountId, context.companyId);
       const current = await editableSession(tx, context.accountId, month);
-      const item = await tx.bankStatementItem.findFirst({ where: { id: itemId, accountId: context.accountId, date: monthRange(month) } });
+      const item = await tx.bankStatementItem.findFirst({ where: { id: itemId, accountId: context.accountId, date: monthRange(month) }, include: sourceInclude });
       if (!item) throw new Error('Movimento não encontrado nesta conta e mês.');
       if (item.activeGroupId) throw new Error('Este movimento já está conciliado. Desfaça o vínculo antes de ignorá-lo.');
       const changed = !!item.ignoredAt !== ignored;
-      const updated = changed ? await tx.bankStatementItem.update({ where: { id: item.id }, data: {
+      const updated = changed ? await tx.bankStatementItem.update({ include: sourceInclude, where: { id: item.id }, data: {
         ignoredAt: ignored ? new Date() : null, ignoredBy: ignored ? context.userId : null
       } }) : item;
       if (changed) await tx.bankReconciliationEvent.create({ data: { reconciliationId: current.id, userId: context.userId,
@@ -296,7 +343,7 @@ export default class BankReconciliationService {
   static async scanMissing(context: BankContext, month: string, afterId = 0, strategy: BankMatchingStrategy = 'classic') {
     const { accountIds } = await access(context);
     const found = await prisma.bankStatementItem.findMany({ where: { accountId: context.accountId, date: monthRange(month), activeGroupId: null, ignoredAt: null, id: { gt: afterId } },
-      orderBy: { id: 'asc' }, take: 6 });
+      include: sourceInclude, orderBy: { id: 'asc' }, take: 6 });
     const items = found.slice(0, 5);
     const results = items.length ? await this.searchCandidates(context, month, items.map(item => [item]), accountIds, false, prisma, strategy) : [];
     return { rows: items.map((item, index) => ({ item, result: { itemId: item.id, ...results[index] } })),
@@ -316,7 +363,7 @@ export default class BankReconciliationService {
       db.financialTransaction.findMany({ where: guided ? { ...base, AND: [transactionScope(context, accountIds), financialDateWhere(nearbyRange)] } : base, select: transactionSelect, orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }], take: nearbyLimit + 1 }),
       db.bankStatementItem.findMany({ where: { accountId: context.accountId, activeGroupId: null, ignoredAt: null, AND: [{ date: nearbyRange }, { date: monthRange(month) }] }, orderBy: { date: 'asc' }, take: neighborLimit + 1 }),
       db.bankReconciliationGroup.findMany({ where: { status: 'CONFIRMED', reconciliation: { accountId: context.accountId }, transactions: { every: { active: true, transaction: transactionScope(context, accountIds) } } },
-        include: { items: { include: { item: { select: { description: true, normalizedDescription: true } } } }, transactions: { include: { transaction: { select: transactionSelect } } } }, orderBy: { id: 'desc' }, take: 100 }),
+        include: { items: { include: { item: { select: { description: true, normalizedDescription: true, identityKey: true } } } }, transactions: { include: { transaction: { select: transactionSelect } } } }, orderBy: { id: 'desc' }, take: 100 }),
       db.financialTransaction.count({ where: { AND: [transactionScope(context), financialDateWhere(range)], NOT: transactionScope(context, accountIds),
         bankReconciliationLinks: { none: { accountId: context.accountId, active: true } } } })
     ]);
@@ -352,7 +399,7 @@ export default class BankReconciliationService {
       ? [descriptionPair(g.items[0].item.description, g.transactions[0].transaction.description)] : []));
     return Promise.all(ranked.map(async ({ items, neighbors, limited, evidence, candidates: initial }) => {
       let candidates = initial.filter(c => !rejected.has(c.key));
-      const examples = history.map(g => ({
+      const examples = history.filter(g => g.items.every(i => !i.item.identityKey.startsWith('OF:'))).map(g => ({
         statement: g.items.map(i => i.item.description).join(' / '),
         transactions: g.transactions.flatMap(t => t.transaction ? [{ description: t.transaction.description, version: t.transaction.updatedAt.toISOString() }] : []),
         relevance: Math.max(...items.flatMap(i => g.items.map(h => similarity(i.description, h.item.description)))),
@@ -377,7 +424,9 @@ export default class BankReconciliationService {
       const confidenceByKey = new Map(candidates.map(c => [c.key, c.confidence]));
       let cacheId: number | undefined, aiMessage: string | undefined;
       const needsAi = shouldUseBankAi(candidates);
-      if (candidates.length && assessment !== 'POSSIBLE_MISSING' && (!guided || needsAi) && (useAi === true || (useAi === 'auto' && needsAi))) {
+      if (items.some(i => i.identityKey.startsWith('OF:'))) {
+        if (useAi === true) aiMessage = 'Movimentos do Open Finance usam apenas sugestões locais.';
+      } else if (candidates.length && assessment !== 'POSSIBLE_MISSING' && (!guided || needsAi) && (useAi === true || (useAi === 'auto' && needsAi))) {
         const result = await suggestBankMatchByAi({ context, items, candidates, examples });
         // AI can reorder suggestions, but cannot promote their confidence or return stale cached criteria.
         candidates = result.candidates.map(c => ({ ...c, confidence: confidenceByKey.get(c.key) })); cacheId = result.cacheId; aiMessage = result.message;

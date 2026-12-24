@@ -8,20 +8,10 @@ interface DescriptionSuggestionRequest {
   existingTx?: Prisma.TransactionClient;
 }
 
-/** Return the description of the last explicitly reconciled transaction visible to this user. */
-export async function loadReconciliationDescriptionSuggestions({
-  companyId, userId, sourceDescriptions, existingTx
-}: DescriptionSuggestionRequest): Promise<Map<string, string>> {
-  const descriptions = [...new Set(sourceDescriptions.filter(text => text.trim()))];
-  if (!descriptions.length) return new Map();
-
+function visibleAccounts(companyId: number, userId: number) {
   // Check current workspace membership, Cash access, and both sides of each linked transaction
   // in the same snapshot as the evidence. Never send descriptions from hidden accounts to the caller.
-  const rows = await (existingTx ?? prisma).$queryRaw<Array<{ source: string; description: string }>>`
-    WITH requested AS (
-      SELECT source, cash_reconciliation_description_hash(source) AS hash
-      FROM unnest(${descriptions}::text[]) AS inputs(source)
-    ), visible_accounts AS (
+  return Prisma.sql`
       SELECT a.id
       FROM "UserCompany" m
       JOIN "FinancialAccount" a ON a."companyId" = m."companyId" AND a.purpose = 'GENERAL'
@@ -33,7 +23,20 @@ export async function loadReconciliationDescriptionSuggestions({
           SELECT FROM "UserFinancialAccountAccess" p WHERE p."financialAccountId" = a.id
             AND p."userId" = m."userId" AND p."companyId" = m."companyId"
         )))
-    ), evidence AS (
+  `;
+}
+
+/** Return the description of the last explicitly reconciled transaction visible to this user. */
+export async function loadReconciliationDescriptionSuggestions({
+  companyId, userId, sourceDescriptions, existingTx
+}: DescriptionSuggestionRequest): Promise<Map<string, string>> {
+  const descriptions = [...new Set(sourceDescriptions.filter(text => text.trim()))];
+  if (!descriptions.length) return new Map();
+  const rows = await (existingTx ?? prisma).$queryRaw<Array<{ source: string; description: string }>>`
+    WITH requested AS (
+      SELECT source, cash_reconciliation_description_hash(source) AS hash
+      FROM unnest(${descriptions}::text[]) AS inputs(source)
+    ), visible_accounts AS (${visibleAccounts(companyId, userId)}), evidence AS (
       SELECT h."sourceHash" AS hash, h."confirmedAt" AS decided, h."transactionId"
       FROM "CreditCardDescriptionHistory" h
       JOIN visible_accounts a ON a.id = h."accountId"
@@ -71,4 +74,51 @@ export async function loadReconciliationDescriptionSuggestions({
     SELECT requested.source, latest.description FROM requested JOIN latest USING (hash)
   `;
   return new Map(rows.map(row => [row.source, row.description]));
+}
+
+// Only one-to-one confirmations are examples. Read the current transaction so an edit,
+// undo or revoked account grant takes effect without retaining a second copy of history.
+export async function openFinanceSuggestion(companyId: number, userId: number, itemId: number) {
+  const rows = await prisma.$queryRaw<Array<{ description: string; categoryId: number; votes: number; total: number }>>`
+    WITH visible AS (${visibleAccounts(companyId, userId)}), target AS (
+      SELECT src.amount, s.*, cash_reconciliation_description_hash(src.description) AS label,
+             cash_reconciliation_description_hash(s."descriptionRaw") AS raw
+      FROM "BankStatementItem" src
+      JOIN visible v ON v.id = src."accountId"
+      JOIN "CashOpenFinanceMovement" s ON s."itemId" = src.id
+      WHERE src.id = ${itemId}
+    ), candidates AS (
+      SELECT btrim(t.description) AS description, c.id AS category, g."createdAt" AS decided, t.id,
+        (CASE WHEN cash_reconciliation_description_hash(i.description) IN (s.label, s.raw) THEN 4
+              WHEN cash_reconciliation_description_hash(o."descriptionRaw") IN (s.label, s.raw) THEN 3 ELSE 0 END
+         + CASE WHEN s.merchant = o.merchant AND btrim(s.merchant) <> '' THEN 2 ELSE 0 END
+         + CASE WHEN s."categoryId" = o."categoryId" OR (s."categoryId" IS NULL AND s.category = o.category) THEN 1 ELSE 0 END) AS score
+      FROM target s
+      JOIN "BankStatementItem" i ON i.id <> s."itemId" AND sign(i.amount) = sign(s.amount)
+      JOIN visible v ON v.id = i."accountId"
+      LEFT JOIN "CashOpenFinanceMovement" o ON o."itemId" = i.id
+      JOIN "BankReconciliationGroup" g ON g.id = i."activeGroupId" AND g.status = 'CONFIRMED'
+      JOIN "BankReconciliation" r ON r.id = g."reconciliationId" AND r."accountId" = i."accountId"
+      JOIN "BankReconciliationTransaction" l ON l."groupId" = g.id AND l."accountId" = i."accountId" AND l.active
+      JOIN "FinancialTransaction" t ON t.id = l."transactionId" AND t."companyId" = ${companyId}
+      JOIN "FinancialCategory" c ON c.id = t."categoryId" AND c."companyId" = t."companyId" AND c.type = t.type
+      WHERE i."ignoredAt" IS NULL AND t.status = 'COMPLETED' AND t."entryKind" = 'NORMAL' AND t."archivedAt" IS NULL
+        AND NOT t."isExternalCreditCardSettlement" AND btrim(t.description) <> ''
+        AND ((i.amount < 0 AND t.type = 'EXPENSE' AND t."fromAccountId" = v.id)
+          OR (i.amount > 0 AND t.type = 'INCOME' AND t."toAccountId" = v.id))
+        AND (t."fromAccountId" IS NULL OR t."fromAccountId" IN (SELECT id FROM visible))
+        AND (t."toAccountId" IS NULL OR t."toAccountId" IN (SELECT id FROM visible))
+        AND NOT EXISTS (SELECT FROM "BankReconciliationGroupItem" other WHERE other."groupId" = g.id AND other."itemId" <> i.id)
+        AND NOT EXISTS (SELECT FROM "BankReconciliationTransaction" other WHERE other."groupId" = g.id AND other.id <> l.id)
+    ), ranked AS (
+      SELECT *, count(*) OVER (PARTITION BY score, category)::int AS votes, count(*) OVER (PARTITION BY score)::int AS total
+      FROM candidates WHERE score >= 2
+    )
+    SELECT description, category AS "categoryId", votes, total FROM ranked
+    ORDER BY score DESC, votes DESC, decided DESC, id DESC LIMIT 1
+  `;
+  const choice = rows[0];
+  if (!choice) return null;
+  if (choice.votes * 2 <= choice.total) return { suggestedDescription: null, suggestedCategoryId: null, suggestionCount: 0 };
+  return { suggestedDescription: choice.description, suggestedCategoryId: choice.categoryId, suggestionCount: choice.votes };
 }

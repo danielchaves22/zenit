@@ -7,7 +7,7 @@ audience: user
 visibility: public
 status: active
 owner: product
-last_reviewed: 2026-11-23
+last_reviewed: 2026-12-24
 summary: Use a conciliação para comparar extratos com os lançamentos do Cash e tratar diferenças.
 ---
 
@@ -16,6 +16,18 @@ summary: Use a conciliação para comparar extratos com os lançamentos do Cash 
 ## Abrir a conciliação
 
 Em **Contas**, escolha **Conciliar** na conta corrente ou poupança e selecione o mês. Confira a conta e o período antes de importar o arquivo.
+
+## Open Finance para uso pessoal
+
+Quando o acesso pessoal ao Pluggy Passport estiver configurado no seu espaço, abra **Contas** e expanda **Open Finance**. Selecione **Vincular** na conta corrente ou poupança, confira a instituição e o final do número e confirme o vínculo. Cada conta do banco pode ficar vinculada a uma única conta do Cash.
+
+**Consultar saldo** mostra o disponível informado pelo banco, o saldo do Cash no momento da consulta e a diferença (banco menos Cash). O Passport pode fornecer o último valor salvo. Confira a origem, o horário de atualização e eventuais bloqueios antes de investigar uma diferença. Se houver várias contas vinculadas, **Consultar todos os saldos** faz a conferência para cada uma. A consulta não ajusta os saldos.
+
+Na conciliação da conta, escolha o mês e clique em **Buscar extrato via Open Finance**. A prévia exibe movimentos efetivados. Confira especialmente aqueles que coincidem em data e valor com dados já importados. Eles ficam desmarcados para revisão. Um movimento já identificado não pode ser importado novamente. Em um mês fechado, somente a prévia fica disponível.
+
+Clique em **Importar selecionados** para enviar os itens à fila de conciliação. Pessoas com permissão para conciliar essa conta também poderão ver os movimentos importados. As suas credenciais do Passport permanecem privadas. Só uma ação sua pode criar ou liquidar um lançamento. A descrição do banco e a categoria externa, quando disponível, ficam separadas dos dados escolhidos por você. Ao criar um lançamento, revise e aplique individualmente as sugestões que fizerem sentido.
+
+**Desvincular** interrompe as consultas pelo Cash e mantém a conciliação anterior. Para revogar o acesso do provedor, use o Passport e as opções de consentimento no seu banco.
 
 ## Nova conciliação durante a transição
 

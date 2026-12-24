@@ -1,0 +1,48 @@
+import api from '@/lib/api';
+import { getErrorStatus } from '@/lib/http-error';
+
+export const openFinanceBase = '/financial/open-finance';
+export const openFinanceAccountPath = (id: number | string) => `${openFinanceBase}/accounts/${id}`;
+
+export interface OpenFinanceBalance {
+  amount: string;
+  cashBalance: string;
+  difference: string;
+  updatedAt: string | null;
+  checkedAt: string;
+  source: 'REALTIME' | 'CACHED';
+  blocked: string | null;
+  invested: string | null;
+}
+
+export interface OpenFinanceLink {
+  accountId: number;
+  bankName: string;
+  maskedNumber: string | null;
+  balance: OpenFinanceBalance | null;
+}
+
+export interface OpenFinanceOption {
+  key: string;
+  bankName: string;
+  name: string;
+  maskedNumber: string | null;
+  type: 'CHECKING' | 'SAVINGS';
+  linked: boolean;
+}
+
+export interface OpenFinanceLinks {
+  enabled: boolean;
+  links: OpenFinanceLink[];
+}
+
+// Only reads Cash's local configuration. All requests to the bank require an explicit action.
+export async function getOpenFinanceLinks(signal?: AbortSignal): Promise<OpenFinanceLinks> {
+  try {
+    const { data } = await api.get<OpenFinanceLinks>(`${openFinanceBase}/links`, { signal });
+    return data;
+  } catch (error) {
+    if (getErrorStatus(error) === 404) return { enabled: false, links: [] };
+    throw error;
+  }
+}

@@ -23,7 +23,7 @@ describe('Bank reconciliation description prefill', () => {
     jest.resetAllMocks();
     jest.mocked(prisma.financialAccount.findFirst).mockResolvedValue({ id: 12, type: 'CHECKING', purpose: 'GENERAL' } as any);
     jest.mocked(AccountAccess.getUserAccessibleAccounts).mockResolvedValue([12]);
-    jest.mocked(prisma.bankStatementItem.findMany).mockResolvedValue([{ id: 44, description: raw, amount: '12.50' }] as any);
+    jest.mocked(prisma.bankStatementItem.findMany).mockResolvedValue([{ id: 44, identityKey: 'NUBANK:example', description: raw, amount: '12.50' }] as any);
   });
 
   it('looks up the original description on the selected open statement item, in the user and company context', async () => {

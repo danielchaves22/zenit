@@ -23,6 +23,7 @@ Para usar os aplicativos, comece pelos [guias públicos](help/zenit-documentatio
 | Canal, conectores e entrega         | [Documentação do Hub](https://github.com/danielchaves22/zenit-hub/tree/master/docs)                                                                                                           |
 | Assuntos, sincronização e lembretes | [Documentação do Day](https://github.com/danielchaves22/zenit-day/tree/master/docs)                                                                                                           |
 | Site e portal de documentação       | [Publicação](operations/site/zenitapp-public-site-setup-guide.md)                                                                                                                             |
+| Open Finance pessoal no Cash        | [Configuração do Pluggy Passport](integrations/pluggy-passport.md) |
 | Estilo e metadados                  | [Estilo](internal/decisions/docs-style-guide.md), [schema](internal/decisions/docs-frontmatter-schema.md)                                                                                     |
 
 O domínio financeiro pertence ao Cash; assuntos e regras de lembretes pertencem ao Day; eventos pertencem ao Calendar; o Hub mantém conexões, consentimentos de envio e estado de entrega. Não copie contratos completos entre repositórios: faça referência à fonte responsável.

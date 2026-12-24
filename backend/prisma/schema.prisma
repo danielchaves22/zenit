@@ -679,6 +679,7 @@ model UserCompany {
   manageFinancialCategories Boolean @default(false)
   user      User    @relation(fields: [userId], references: [id])
   company   Company @relation(fields: [companyId], references: [id])
+  openFinanceLinks CashOpenFinanceLink[]
 
   @@unique([userId, companyId])
   @@index([companyId, isCompanyOwner])
@@ -783,6 +784,7 @@ model FinancialAccount {
   bankReconciliations   BankReconciliation[]
   bankStatementImports  BankStatementImport[]
   bankStatementItems    BankStatementItem[]
+  openFinanceLink       CashOpenFinanceLink?
   bankMatchCaches       BankMatchCache[]
   creditCardReconciliationSessions CreditCardReconciliationSession[]
 
@@ -950,6 +952,37 @@ model BankReconciliation {
   @@unique([accountId, month])
 }
 
+// The Passport belongs to one user in one workspace. No API credentials in the database.
+model CashOpenFinanceLink {
+  id              Int              @id @default(autoincrement())
+  accountId       Int              @unique
+  account         FinancialAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  userId          Int
+  companyId       Int
+  member          UserCompany      @relation(fields: [userId, companyId], references: [userId, companyId], onDelete: Cascade)
+  remoteAccountId String           @unique
+  itemId          String
+  bankCode        String?
+  bankName        String
+  maskedNumber    String?
+  accountSignature String
+  lastBalance     Json?
+  createdAt       DateTime         @default(now())
+
+  @@index([userId, companyId])
+}
+
+// Kept with the imported item, even after unlinking. Confirmed links supply the Cash side.
+model CashOpenFinanceMovement {
+  itemId         Int               @id
+  item           BankStatementItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  descriptionRaw String?
+  categoryId     String?
+  category       String?
+  merchant       String?
+  operationType  String?
+}
+
 model BankStatementImport {
   id              Int @id @default(autoincrement())
   accountId       Int
@@ -988,6 +1021,7 @@ model BankStatementItem {
   createdAt             DateTime @default(now())
   imports               BankStatementImportItem[]
   groupHistory          BankReconciliationGroupItem[]
+  openFinance           CashOpenFinanceMovement?
 
   @@unique([accountId, identityKey])
   @@index([accountId, externalId])

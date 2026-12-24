@@ -9,7 +9,8 @@ const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const link = z.object({ itemIds, transactions: z.array(z.object({ id, version: z.string().datetime() })).min(1).max(20),
   settlePending: z.boolean().optional(), settlementDate: date.optional(), note: z.string().trim().max(500).optional(),
   cacheId: id.optional(), candidateKey: z.string().max(64).optional(), feedbackToken: z.string().max(12000).optional() });
-const file = z.object({ fileBase64: z.string().min(1).max(6_666_668), fileName: z.string().trim().min(1).max(255) });
+const file = z.object({ fileBase64: z.string().min(1).max(6_666_668), fileName: z.string().trim().min(1).max(255),
+  overlapToken: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 const paging = z.object({ page: z.coerce.number().int().min(1).max(100000).default(1), filter: z.enum(['ALL', 'PENDING', 'CONFIRMED', 'IGNORED']).default('ALL') });
 
 // Validate each source separately: query/body can never override the authorized path account.
@@ -30,7 +31,7 @@ function endpoint(action: (context: BankContext, month: string, req: Request) =>
 }
 export const loadBankReconciliation = endpoint((c, m, req) => { const q = paging.parse(req.query); return Service.load(c, m, q.page, q.filter); });
 export const previewBankStatement = endpoint((c, m, req) => Service.preview(c, m, file.parse(req.body).fileBase64));
-export const importBankStatement = endpoint((c, m, req) => { const f = file.parse(req.body); return Service.import(c, m, f.fileBase64, f.fileName); });
+export const importBankStatement = endpoint((c, m, req) => { const f = file.parse(req.body); return Service.import(c, m, f.fileBase64, f.fileName, f.overlapToken); });
 export const resetBankReconciliation = endpoint((c, m, req) => { z.object({ confirmed: z.literal(true) }).parse(req.body); return Service.reset(c, m); });
 export const updateBankStatementIgnore = endpoint((c, m, req) => Service.setIgnored(c, m, z.coerce.number().int().positive().parse(req.params.itemId), z.object({ ignored: z.boolean() }).parse(req.body).ignored));
 export const suggestBankCreateDescription = endpoint((c, m, req) =>

@@ -6,6 +6,7 @@ import { BankCandidate, BankDiagnosis, BankItem, BankSearchResult, BankTransacti
 import { BankRowSearch } from '@/hooks/useBankRuleSearch';
 import { BankMatchConfidence } from './BankMatchConfidence';
 import BankManualMatchSearch from './BankManualMatchSearch';
+import BankOpenFinanceSource from './BankOpenFinanceSource';
 
 export const bankDiagnosisLabels: Record<BankDiagnosis, string> = {
   READY: 'Prontos para conferir', AMBIGUOUS: 'Comparar alternativas', AMOUNT_DIFFERENCE: 'Conferir valor',
@@ -42,7 +43,8 @@ export default function BankGuidedQueue(props: Props) {
   const [search, setSearch] = useState('');
   const focusHeading = useRef<HTMLHeadingElement>(null);
   const previousIds = useRef<number[]>([]);
-  const visible = items.filter(item => !search || `${item.description} ${item.amount} ${bankDate(item.date)}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
+  const visible = items.filter(item => !search || [item.description, item.amount, bankDate(item.date), item.openFinance?.descriptionRaw,
+    item.openFinance?.category, item.openFinance?.merchant].join(' ').toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   const focused = visible.find(item => item.id === focusId) || visible[0];
   useEffect(() => {
     if (!loading && visible.length && !visible.some(item => item.id === focusId)) {
@@ -125,7 +127,7 @@ export default function BankGuidedQueue(props: Props) {
           <button className="inline-flex items-center gap-1 text-xs text-tone-blue disabled:opacity-40" disabled={busy || !focused || focused.id === visible.at(-1)?.id} onClick={focusNext}>Próximo <ArrowRight size={14} /></button>
         </div>
         {!focused ? <p className="py-10 text-sm text-text-muted">Escolha um movimento para comparar com o Cash.</p> : !groupMode && (focused.activeGroupId || focused.ignoredAt) || closed ? <div className="space-y-3 py-5">
-          <p className="break-words font-medium">{focused.description}</p><p>{bankDate(focused.date)} · {bankCurrency(focused.amount)}</p>
+          <p className="break-words font-medium">{focused.description}</p><BankOpenFinanceSource item={focused} /><p>{bankDate(focused.date)} · {bankCurrency(focused.amount)}</p>
           {focused.activeGroupId ? <Button variant="outline" onClick={props.onAudit}>Ver vínculo no histórico</Button> : focused.ignoredAt && !closed ? <Button variant="outline" disabled={busy} onClick={() => props.onIgnore(focused)}>Voltar a conferir</Button> : <p className="text-sm text-text-muted">Reabra o mês para trabalhar nas pendências.</p>}
         </div> : <>
           {diagnosis && <div className="my-4 rounded-lg bg-background p-3"><p className="text-sm font-semibold">{bankDiagnosisLabels[diagnosis]}</p><p className="mt-1 text-sm text-text-muted">{guidance[diagnosis]}</p></div>}
@@ -133,7 +135,11 @@ export default function BankGuidedQueue(props: Props) {
           {!groupMode && entry?.status === 'error' && <p role="alert" className="my-3 text-sm text-tone-amber">{entry.result?.error} <button className="underline" disabled={busy} onClick={() => props.onRetry(focused)}>Tentar novamente</button></p>}
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="min-w-0 rounded-lg border border-border p-3"><h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-text-muted">No extrato</h3>
-              {(candidate?.items || contextItems).map(item => <div key={item.id} className="mb-3 last:mb-0"><p className="break-words text-sm">{item.description}</p><p className="mt-2 text-lg font-semibold">{bankCurrency(item.amount)}</p><p className="mt-1 text-xs text-text-muted">{bankDate(item.date)}</p></div>)}
+              {(candidate?.items || contextItems).map(item => <div key={item.id} className="mb-3 last:mb-0">
+                <p className="break-words text-sm">{item.description}</p>
+                <BankOpenFinanceSource item={contextItems.find(source => source.id === item.id) || item} />
+                <p className="mt-2 text-lg font-semibold">{bankCurrency(item.amount)}</p><p className="mt-1 text-xs text-text-muted">{bankDate(item.date)}</p>
+              </div>)}
             </div>
             <div className="min-w-0 rounded-lg border border-border p-3"><h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-text-muted">No Cash</h3>
               {candidate ? candidate.transactions.map(transaction => <div key={transaction.id} className="mb-3 last:mb-0"><p className="break-words text-sm">{transaction.description}</p><p className="mt-2 text-lg font-semibold">{bankCurrency(transaction.amount)}</p><p className="mt-1 text-xs text-text-muted">{bankDate(transaction.date)} · {transaction.status === 'PENDING' ? 'Pendente' : 'Liquidado'}</p>
@@ -158,7 +164,7 @@ export default function BankGuidedQueue(props: Props) {
           {props.message && <p role="status" className="mt-3 text-sm text-tone-amber">{props.message}</p>}
           <div className="mt-5 flex flex-wrap gap-2 border-t border-border pt-4">
             <Button variant="outline" disabled={busy} onClick={() => setManualOpen(open => !open)}><Search size={15} /> {manualOpen ? 'Fechar busca manual' : 'Buscar no Cash'}</Button>
-            {!groupMode && candidate && ['MEDIUM_LOW', 'LOW'].includes(candidate.confidence?.level || '') && <Button variant="outline" disabled={busy || props.aiBusy || !!result?.cacheId} onClick={() => props.onAi(focused)}>{props.aiBusy ? 'Consultando IA…' : result?.cacheId ? 'Parecer da IA recebido' : 'Solicitar parecer da IA'}</Button>}
+            {!groupMode && !focused.openFinance && candidate && ['MEDIUM_LOW', 'LOW'].includes(candidate.confidence?.level || '') && <Button variant="outline" disabled={busy || props.aiBusy || !!result?.cacheId} onClick={() => props.onAi(focused)}>{props.aiBusy ? 'Consultando IA…' : result?.cacheId ? 'Parecer da IA recebido' : 'Solicitar parecer da IA'}</Button>}
           </div>
           {manualOpen && <BankManualMatchSearch key={contextItems.map(i => i.id).join(',')} base={props.base} items={contextItems} returnTo={returnTo} disabled={busy} onReview={props.onReview} />}
           <details className="mt-4 text-sm"><summary className="cursor-pointer text-text-muted">Outras ações para este movimento</summary>

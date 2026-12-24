@@ -11,6 +11,8 @@ import { useToast } from '@/components/ui/ToastContext';
 import { ConfirmationModal } from '@/components/ui/ConfirmationModal';
 import { useConfirmation } from '@/hooks/useConfirmation';
 import { PageGuard } from '@/components/ui/AccessGuard';
+import { useAuth } from '@/contexts/AuthContext';
+import { OpenFinanceAccounts } from '@/components/financial/OpenFinanceAccounts';
 import {
   AlertTriangle,
   ChevronDown,
@@ -110,7 +112,7 @@ function AccountsPageInner() {
 
   useEffect(() => {
     void fetchAccounts();
-  }, [filterStatus, filterType]);
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -136,11 +138,9 @@ function AccountsPageInner() {
     setError(null);
 
     try {
-      const params = new URLSearchParams();
-      if (filterType) params.append('type', filterType);
-      if (filterStatus) params.append('isActive', filterStatus);
-
-      const response = await api.get(`/financial/accounts?${params.toString()}`);
+      // Keep all permitted accounts for the independent Open Finance comparison.
+      // The list below already applies both filters locally.
+      const response = await api.get('/financial/accounts');
       const nonCreditCardAccounts = (response.data || []).filter(
         (account: Account) => account.type !== 'CREDIT_CARD'
       );
@@ -337,13 +337,13 @@ function AccountsPageInner() {
         ]}
       />
 
-      <div className="mb-6 flex items-center justify-between">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold text-text">Contas Financeiras</h1>
-        <div className="flex gap-3">
+        <div className="flex flex-wrap gap-3">
           <Link href="/financial/credit-cards">
             <Button variant="outline" className="flex items-center gap-2">
               <CreditCard size={16} />
-              Cartoes e Faturas
+              Cartões e Faturas
             </Button>
           </Link>
           <Link href="/financial/accounts/new">
@@ -355,6 +355,8 @@ function AccountsPageInner() {
         </div>
       </div>
 
+      {!loading && !error && accounts.length > 0 && <OpenFinanceAccounts accounts={accounts} />}
+
       <Card className="mb-6">
         <div className="flex flex-wrap items-end gap-4">
           <div>
@@ -362,7 +364,7 @@ function AccountsPageInner() {
             <select
               value={filterType}
               onChange={(event) => setFilterType(event.target.value)}
-              className="rounded border border-border bg-background px-2 py-1.5 text-text focus:border-accent focus:outline-none focus:ring"
+              className="rounded border border-border bg-background py-1.5 pl-2 pr-9 text-text focus:border-accent focus:outline-none focus:ring"
             >
               <option value="">Todos os tipos</option>
               <option value="CHECKING">Conta Corrente</option>
@@ -377,7 +379,7 @@ function AccountsPageInner() {
             <select
               value={filterStatus}
               onChange={(event) => setFilterStatus(event.target.value)}
-              className="rounded border border-border bg-background px-2 py-1.5 text-text focus:border-accent focus:outline-none focus:ring"
+              className="rounded border border-border bg-background py-1.5 pl-2 pr-9 text-text focus:border-accent focus:outline-none focus:ring"
             >
               <option value="">Todos</option>
               <option value="true">Ativas</option>
@@ -428,7 +430,7 @@ function AccountsPageInner() {
             </Link>
           </div>
         ) : (
-          <div className="overflow-x-auto md:overflow-visible">
+          <div className="overflow-x-auto 2xl:overflow-visible">
             <table className="w-full">
               <thead className="bg-elevated text-xs uppercase text-text-muted">
                 <tr>
@@ -734,9 +736,10 @@ function AccountsPageInner() {
 }
 
 export default function AccountsPage() {
+  const { companyId, userId } = useAuth();
   return (
     <PageGuard requiredRole="USER" requiredPermission="FINANCIAL_ACCOUNTS">
-      <AccountsPageInner />
+      <AccountsPageInner key={`${companyId}:${userId}`} />
     </PageGuard>
   );
 }

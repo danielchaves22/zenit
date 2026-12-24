@@ -1,4 +1,12 @@
-export interface BankItem { id: number; date: string; amount: string; description: string; activeGroupId?: number | null; ignoredAt?: string | null; ignoredBy?: number | null }
+export interface BankItem {
+  id: number; date: string; amount: string; description: string; activeGroupId?: number | null; ignoredAt?: string | null; ignoredBy?: number | null;
+  openFinance?: { descriptionRaw: string | null; category: string | null; merchant: string | null } | null;
+}
+export interface BankCreateSuggestion {
+  suggestedDescription: string | null;
+  suggestedCategoryId?: number | null;
+  suggestionCount?: number;
+}
 export interface BankTransaction {
   id: number; description: string; amount: string; date: string; effectiveDate?: string | null; dueDate?: string | null;
   status: string; type: string; version: string;
@@ -41,11 +49,22 @@ export interface BankImport {
 }
 export interface BankWorkspace {
   account: { id: number; name: string; isActive: boolean }; month: string; session: BankMonth | null;
+  openFinance?: { bankName: string; maskedNumber: string | null } | null;
   items: BankItem[]; page: number; pageSize: number; total: number;
   summary: { total: number; pending: number; confirmed: number; ignored: number; credits: string; debits: string; unmatchedTransactions: number; restrictedTransactions: number };
   imports: BankImport[]; history: BankMonth[];
 }
+export interface BankOpenFinancePreview {
+  token: string; month: string; bankName: string;
+  credits: string; debits: string; closingBalance: string | null; balanceDate: string | null;
+  movements: Array<{
+    id: string; date: string; amount: string; description: string; category: string | null; descriptionRaw: string | null;
+    status: 'NEW' | 'EXISTING' | 'REVIEW'; reason?: string;
+  }>;
+  warnings: string[];
+}
 export interface BankPreview {
+  overlap?: { token: string; conflicts: string[] };
   bank: string; format: string; accountNumber: string | null; startDate: string | null; endDate: string | null;
   openingBalance: string | null; closingBalance: string | null; balanceDate: string | null;
   inMonth: number; outsideCount: number; total: number; existing: number; credits: string; debits: string;

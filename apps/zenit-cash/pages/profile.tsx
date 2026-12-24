@@ -108,7 +108,7 @@ const financialProfileStatePresentation = {
 };
 
 export default function ProfilePage() {
-  const { user, userId, companyId } = useAuth();
+  const { user, userId, companyId, companyName } = useAuth();
   const { addToast } = useToast();
 
   const [formData, setFormData] = useState({
@@ -414,6 +414,21 @@ export default function ProfilePage() {
               {loadingProfile ? 'Salvando...' : 'Salvar Alteracoes'}
             </Button>
           </form>
+          {userId && companyId && (
+            <details className="mt-5 border-t border-border pt-4 text-sm">
+              <summary className="cursor-pointer font-medium text-text">Identificadores para integrações</summary>
+              <dl className="mt-3 space-y-2 text-text-muted">
+                <div className="flex flex-wrap justify-between gap-2">
+                  <dt>ID do meu usuário</dt>
+                  <dd className="select-all font-mono text-text">{userId}</dd>
+                </div>
+                <div className="flex flex-wrap justify-between gap-2">
+                  <dt className="min-w-0 break-words">ID do espaço ativo{companyName && ` · ${companyName}`}</dt>
+                  <dd className="select-all font-mono text-text">{companyId}</dd>
+                </div>
+              </dl>
+            </details>
+          )}
           </Card>
 
           <Card

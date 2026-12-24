@@ -1,6 +1,7 @@
 import { getHabitualExpensePreference, saveHabitualExpensePreference } from '../controllers/habitual-expense-preference.controller';
 import { saveHabitualExpensePreferenceSchema } from '../validators/habitual-expense-preference.validator';
 import { Router } from 'express';
+import openFinanceRoutes from './open-finance.routes';
 import {
   requireAccountAccess,
   requireExistingTransactionAccountAccess,
@@ -215,6 +216,7 @@ import {
 import rateLimit from 'express-rate-limit';
 
 const router = Router();
+router.use('/open-finance', openFinanceRoutes);
 const creditCardValueAnalysisLimit = rateLimit({
   windowMs: 60_000,
   max: 10,

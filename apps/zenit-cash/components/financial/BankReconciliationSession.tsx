@@ -8,7 +8,9 @@ import { ConfirmationModal } from '@/components/ui/ConfirmationModal';
 import { InfoModalButton } from '@/components/ui/InfoModalButton';
 import { AutocompleteInput, type AutocompleteSuggestion } from '@/components/ui/AutoCompleteInput';
 import { useToast } from '@/components/ui/ToastContext';
-import CategorySelect, { type CategoryOption } from './CategorySelect';
+import CategorySelect, { type CategoryOption, orderCategoriesForSelect } from './CategorySelect';
+import BankOpenFinanceImport from './BankOpenFinanceImport';
+import BankOpenFinanceSource from './BankOpenFinanceSource';
 import BankMatchReview from './BankMatchReview';
 import BankBatchReview, { BankBatchSnapshot } from './BankBatchReview';
 import { bankBatchSnapshot } from '@/lib/bank-reconciliation-batch';
@@ -18,7 +20,7 @@ import BankGuidedQueue from './BankGuidedQueue';
 import BankReconciliationBalance from './BankReconciliationBalance';
 import { useBankRuleSearch } from '@/hooks/useBankRuleSearch';
 import { BankComputedFilter, useBankFilteredSearch } from '@/hooks/useBankFilteredSearch';
-import { BankAudit, BankCandidate, BankItem, BankLinkChange, BankPreview, BankSearchResult, BankTransaction, BankWorkspace, bankCurrency, bankDate, bankTimestamp, bankTotal } from '@/lib/bank-reconciliation';
+import { BankAudit, BankCandidate, BankCreateSuggestion, BankItem, BankLinkChange, BankPreview, BankSearchResult, BankTransaction, BankWorkspace, bankCurrency, bankDate, bankTimestamp, bankTotal } from '@/lib/bank-reconciliation';
 
 const fieldClass = 'rounded border border-border-strong bg-background px-3 py-2 text-sm text-text disabled:opacity-50';
 const panelClass = 'p-0 min-w-0 [&>div]:flex [&>div]:h-full [&>div]:min-h-0 [&>div]:flex-col [&>div]:p-4';
@@ -53,7 +55,7 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
   const [reviewError, setReviewError] = useState('');
   const [batchReview, setBatchReview] = useState<BankBatchSnapshot | null>(null), [batchError, setBatchError] = useState('');
   const [savingLinks, setSavingLinks] = useState(false);
-  const [upload, setUpload] = useState<{ fileName: string; fileBase64: string; preview: BankPreview } | null>(null);
+  const [upload, setUpload] = useState<{ fileName: string; fileBase64: string; preview: BankPreview; overlapConfirmed?: boolean } | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
   const [transactions, setTransactions] = useState<{ items: BankTransaction[]; total: number }>({ items: [], total: 0 });
   const [transactionPage, setTransactionPage] = useState(1), [search, setSearch] = useState(''), [searchDraft, setSearchDraft] = useState(''), [days, setDays] = useState(0);
@@ -62,6 +64,7 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
   const [undoId, setUndoId] = useState<number | null>(null), [undoNote, setUndoNote] = useState('');
   const [creating, setCreating] = useState(false), [description, setDescription] = useState(''), [createDate, setCreateDate] = useState('');
   const createDescriptionEdited = useRef(false);
+  const [createSuggestion, setCreateSuggestion] = useState<BankCreateSuggestion | null>(null);
   const [categoryId, setCategoryId] = useState(''), [transfer, setTransfer] = useState(false), [transferAccountId, setTransferAccountId] = useState('');
   const [categories, setCategories] = useState<BankCategoryOption[]>([]);
   const [accounts, setAccounts] = useState<Array<{ id: number; name: string; type: string; isActive: boolean }>>([]);
@@ -83,18 +86,24 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
   const allPageSelected = eligibleItems.length > 0 && eligibleItems.every(item => selected.some(s => s.id === item.id));
   const groupAllowed = selected.length > 0 && selected.length <= 20 && new Set(selected.map(item => Math.sign(Number(item.amount)))).size === 1;
   const createItemId = creating && selected.length === 1 ? selected[0].id : null;
+  const fromOpenFinance = !!createItemId && !!selected[0]?.openFinance;
+  const suggestedCategory = createSuggestion?.suggestedCategoryId && !transfer
+    ? orderCategoriesForSelect(availableCreateCategories).find(row => row.category.id === createSuggestion.suggestedCategoryId) : null;
+  const suggestedText = fromOpenFinance && createSuggestion?.suggestedDescription?.slice(0, 255);
   useEffect(() => {
     if (createItemId === null) return;
     const abort = new AbortController();
-    api.get<{ suggestedDescription: string | null }>(`${base}/items/${createItemId}/description-suggestion`, { signal: abort.signal })
+    api.get<BankCreateSuggestion>(`${base}/items/${createItemId}/description-suggestion`, { signal: abort.signal })
       .then(({ data: suggestion }) => {
-        if (!abort.signal.aborted && !createDescriptionEdited.current && suggestion.suggestedDescription) {
+        if (abort.signal.aborted) return;
+        setCreateSuggestion(suggestion);
+        if (!fromOpenFinance && !createDescriptionEdited.current && suggestion.suggestedDescription) {
           setDescription(suggestion.suggestedDescription.slice(0, 255));
         }
       })
       .catch(() => { /* The statement description remains available when history cannot be loaded. */ });
     return () => abort.abort();
-  }, [base, createItemId]);
+  }, [base, createItemId, fromOpenFinance]);
   useEffect(() => { alive.current = true; return () => { alive.current = false; generation.current++; searchAbort.current?.abort(); }; }, []);
   useEffect(() => { if (selectAllRef.current) selectAllRef.current.indeterminate = !allPageSelected && eligibleItems.some(item => selected.some(s => s.id === item.id)); }, [allPageSelected, eligibleItems, selected]);
 
@@ -136,6 +145,7 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
     else addToast('Selecione até 50 movimentos por busca.', 'error');
   }
   async function suggest(useAi = false, searchItems = selected, asGroup = searchAsGroup) {
+    if (useAi && searchItems.some(item => item.openFinance)) return;
     const explicitRow = searchItems.length === 1 ? searchRows[searchItems[0].id] : undefined;
     if (busy || suggesting || closed || !searchItems.length || (useAi && !(guided ? explicitRow?.status === 'done' && ['MEDIUM_LOW', 'LOW'].includes(explicitRow.result?.candidates[0]?.confidence?.level || '') : canRequestAi))) return;
     const requestId = ++generation.current;
@@ -197,6 +207,17 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
     } catch (e) { if (alive.current) setError(errorMessage(e)); }
     finally { if (alive.current) setBusy(false); if (fileRef.current) fileRef.current.value = ''; }
   }
+  function importedOpenFinance({ created, reused }: { created: number; reused: number }) {
+    changeSelection([]);
+    ruleSearch.invalidate();
+    filteredSearch.invalidate();
+    setTab('statement');
+    setUpload(null);
+    setPage(1);
+    setFilter('PENDING');
+    if (page === 1 && filter === 'PENDING') void refresh();
+    addToast(`Open Finance · Movimentos importados para conferência ${created}${reused ? ` · Já registrados ${reused}` : ''}`);
+  }
   async function confirmReview(settlePending: boolean, settlementDate: string, note: string) {
     if (!review) return;
     generation.current++; searchAbort.current?.abort(); setSuggesting(false);
@@ -231,7 +252,7 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
     try {
       const [categoryResponse, accountResponse] = await Promise.all([api.get('/financial/categories'), api.get('/financial/accounts')]);
       if (!alive.current || generation.current !== selectionGeneration) return;
-      setCategories((categoryResponse.data || []).map((category: any) => ({
+      setCategories((categoryResponse.data || []).filter((category: any) => category.isActive !== false).map((category: any) => ({
         id: category.id,
         name: category.name,
         color: category.color || '#6b7280',
@@ -242,6 +263,7 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
       })));
       setAccounts(accountResponse.data || []);
       createDescriptionEdited.current = false;
+      setCreateSuggestion(null);
       setDescription(items.map(i => i.description).join(' / ').slice(0, 255)); setCreateDate(items[0].date.slice(0, 10));
       setCategoryId(''); setTransfer(false); setTransferAccountId(''); setCreating(true);
     } catch (e) { setError(errorMessage(e)); }
@@ -285,6 +307,10 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
     finally { if (alive.current) setBusy(false); }
   }
 
+  const openFinanceImport = data?.openFinance && data.account.id === accountId && data.month === month &&
+    <BankOpenFinanceImport key={base} account={data.account} month={month} link={data.openFinance} closed={closed}
+      disabled={busy || loading || creating || !!upload || suggesting} onImported={importedOpenFinance} />;
+
   return <div className="flex flex-col gap-3 text-text">
     <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
       <div><Link href="/financial/accounts" className="mb-2 inline-flex items-center gap-1 text-sm text-text-muted hover:text-text"><ArrowLeft size={15} /> Contas</Link>
@@ -308,7 +334,8 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3 py-2">
         {guided ? <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm"><span><strong>{data.summary.pending}</strong> para conferir</span><span className="text-text-muted"><strong>{data.summary.confirmed}</strong> conciliados · <strong>{data.summary.ignored}</strong> ignorados</span></div>
           : <p className="text-sm">Entradas no extrato: <strong className="text-tone-emerald">{bankCurrency(data.summary.credits)}</strong><span className="mx-3">·</span>Saídas: <strong>{bankCurrency(data.summary.debits)}</strong></p>}
-        {closed ? <div className="flex items-center gap-3"><span className="flex items-center gap-1 text-tone-emerald"><CheckCircle2 size={17} /> Mês concluído</span><Button variant="outline" disabled={busy} onClick={() => void mutate('status', { status: 'OPEN' }, 'Mês reaberto.')}>Reabrir mês</Button></div>
+        {(closed || data.summary.total > 0) && openFinanceImport}
+        {closed ? <div className="flex flex-wrap items-center gap-3"><span className="flex items-center gap-1 text-tone-emerald"><CheckCircle2 size={17} /> Mês concluído</span><Button variant="outline" disabled={busy} onClick={() => void mutate('status', { status: 'OPEN' }, 'Mês reaberto.')}>Reabrir mês</Button></div>
           : <div className="flex flex-wrap items-center gap-2">{!!data.summary.total && (guided ? <details className="text-xs text-text-muted"><summary className="cursor-pointer">Mais ações</summary><Button variant="outline" disabled={busy || creating} onClick={() => setResetOpen(true)}>Reiniciar conciliação</Button></details> : <Button variant="outline" disabled={busy} onClick={() => setResetOpen(true)}>Reiniciar conciliação</Button>)}<Button disabled={busy || suggesting || guided && creating || !data.summary.total || !!data.summary.pending || !!data.summary.unmatchedTransactions} title="Os movimentos do extrato precisam estar conciliados ou ignorados, e os lançamentos liquidados do mês precisam estar vinculados." className="disabled:opacity-40" onClick={() => void mutate('status', { status: 'COMPLETED' }, 'Conciliação do mês concluída.')}>Concluir mês</Button></div>}
       </div>
       {!closed && (!data.summary.total || guided && upload !== null) && <Card className="shrink-0">
@@ -322,7 +349,11 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
           </div>
           <p className="mt-1 text-sm text-text-muted">Nubank ou Bradesco · OFX e CSV · até 5 MB.</p>
         </div>
-          <label className={`relative inline-flex cursor-pointer items-center gap-2 rounded border border-border-strong px-3 py-2 ${busy ? 'opacity-40' : 'hover:border-blue-500'}`}><Upload size={16} /> Selecionar arquivo<input ref={fileRef} aria-label="Selecionar extrato OFX ou CSV" type="file" accept=".ofx,.csv" disabled={busy || !data.account.isActive} onChange={e => void readFile(e.target.files?.[0])} className="sr-only" /></label></div>
+          <div className="flex flex-wrap items-center gap-2">
+            {!data.summary.total && openFinanceImport}
+            <label className={`relative inline-flex cursor-pointer items-center gap-2 rounded border border-border-strong px-3 py-2 focus-within:ring-2 focus-within:ring-accent ${busy ? 'opacity-40' : 'hover:border-blue-500'}`}><Upload size={16} /> Selecionar arquivo<input ref={fileRef} aria-label="Selecionar extrato OFX ou CSV" type="file" accept=".ofx,.csv" disabled={busy || !data.account.isActive} onChange={e => void readFile(e.target.files?.[0])} className="sr-only" /></label>
+          </div>
+        </div>
         {!data.account.isActive && <p className="mt-3 text-tone-amber">Ative a conta para importar novos extratos.</p>}
         {upload && <div className="mt-5 space-y-3 border-t border-border pt-4">
           <h3 className="font-semibold">Confira antes de importar: {upload.fileName}</h3>
@@ -333,11 +364,23 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
           {upload.preview.openingBalance !== null && <p className="text-sm">Saldo anterior informado: {bankCurrency(upload.preview.openingBalance)}</p>}
           {upload.preview.closingBalance !== null && <p className="text-sm">Saldo final informado: {bankCurrency(upload.preview.closingBalance)}</p>}
           {upload.preview.warnings.map(warning => <p key={warning} className="text-sm text-tone-amber">{warning}</p>)}
+          {upload.preview.overlap && <section className="rounded border border-tone-amber/30 p-3 text-sm">
+            <p className="font-semibold">Possíveis duplicatas com o Open Finance</p>
+            <ul className="my-2 max-h-40 overflow-y-auto break-words">{upload.preview.overlap.conflicts.map((row, i) => <li key={i}>{row}</li>)}</ul>
+            <label className="flex items-start gap-2"><input type="checkbox" checked={!!upload.overlapConfirmed}
+              onChange={event => setUpload({ ...upload, overlapConfirmed: event.target.checked })} />
+              Conferi que são movimentos diferentes e quero importar os itens do arquivo.</label>
+          </section>}
           {!!upload.preview.outsideCount && <details className="rounded border border-tone-amber/25 p-3 text-sm"><summary className="cursor-pointer text-tone-amber">{upload.preview.outsideCount} movimento(s) fora do mês: serão preservados para os respectivos meses.</summary>
             {upload.preview.outside.map((item, index) => <p key={index} className="mt-2 break-words">{bankDate(item.date)} · {item.description} · {bankCurrency(item.amount)}</p>)}</details>}
           <details className="text-sm"><summary className="cursor-pointer">Amostra dos primeiros movimentos</summary>{upload.preview.sample.map((item, index) => <p key={index} className="mt-2 break-words">{bankDate(item.date)} · {item.description} · {bankCurrency(item.amount)}</p>)}</details>
           <p className="text-sm text-text-muted">Ao iniciar, o extrato será salvo para conferência. Nenhum lançamento financeiro será criado ou alterado nesta etapa.</p>
-          <div className="flex gap-3"><Button disabled={busy || suggesting || !upload.preview.inMonth} onClick={async () => { if (await mutate('imports', { fileName: upload.fileName, fileBase64: upload.fileBase64 }, 'Conciliação iniciada. A busca de correspondências começará automaticamente.')) { setUpload(null); setTab('statement'); } }}>{busy ? 'Iniciando…' : 'Iniciar Conciliação'}</Button><Button variant="outline" disabled={busy} onClick={() => setUpload(null)}>Cancelar</Button></div>
+          <div className="flex gap-3"><Button disabled={busy || suggesting || !upload.preview.inMonth || (!!upload.preview.overlap && !upload.overlapConfirmed)}
+            onClick={async () => {
+              if (await mutate('imports', { fileName: upload.fileName, fileBase64: upload.fileBase64,
+                ...(upload.overlapConfirmed && { overlapToken: upload.preview.overlap?.token }) },
+              'Conciliação iniciada. A busca de correspondências começará automaticamente.')) { setUpload(null); setTab('statement'); }
+            }}>{busy ? 'Iniciando…' : 'Iniciar Conciliação'}</Button><Button variant="outline" disabled={busy} onClick={() => setUpload(null)}>Cancelar</Button></div>
         </div>}
       </Card>}
       <div role="tablist" aria-label="Áreas da conciliação" className="flex shrink-0 flex-wrap gap-2 border-b border-border pb-2">
@@ -350,6 +393,9 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
       </div>}
       {creating && <Card headerTitle="Registrar lançamento faltante" headerSubtitle="Confira primeiro se o lançamento já existe. A criação atualizará o saldo e gravará o vínculo na mesma operação.">
         <form className="space-y-4" onSubmit={async e => { e.preventDefault(); if (createFormIncomplete) return; if (await mutate('transactions', { itemIds: selected.map(i => i.id), description, effectiveDate: createDate, categoryId: !transfer && categoryId ? Number(categoryId) : undefined, transferAccountId: transfer && transferAccountId ? Number(transferAccountId) : undefined }, 'Lançamento criado e conciliado.')) setCreating(false); }}>
+          {selected.some(item => item.openFinance) && <div className="space-y-2 rounded-lg border border-border bg-background p-3 text-sm">
+            {selected.map(item => item.openFinance && <div key={item.id}><p className="break-words font-medium">{item.description}</p><BankOpenFinanceSource item={item} /></div>)}
+          </div>}
           <div>
             <div className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1">
               <label htmlFor="bank-reconciliation-description" className="text-sm font-medium text-text-muted">Descrição *</label>
@@ -357,6 +403,16 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
             </div>
             <AutocompleteInput id="bank-reconciliation-description" required autoFocus maxLength={255} value={description} disabled={busy} onChange={editCreateDescription} onSuggestionSelect={handleCreateSuggestionSelect} fetchSuggestions={fetchCreateDescriptionSuggestions} placeholder="Descrição do lançamento" minLength={3} maxSuggestions={10} />
           </div>
+          {((suggestedText && suggestedText !== description) || (suggestedCategory && categoryId !== String(suggestedCategory.category.id))) &&
+            <div className="rounded-lg border border-tone-blue/25 bg-tone-blue-soft p-3 text-sm">
+              <p className="font-medium">Sugestões do histórico do Cash{createSuggestion?.suggestionCount ? ` · ${createSuggestion.suggestionCount} ${createSuggestion.suggestionCount === 1 ? 'confirmação' : 'confirmações'}` : ''}</p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {suggestedText && suggestedText !== description && <Button type="button" variant="outline" disabled={busy} onClick={() => editCreateDescription(suggestedText)}>
+                  <span className="min-w-0 break-words text-left">Usar descrição · {suggestedText}</span></Button>}
+                {suggestedCategory && categoryId !== String(suggestedCategory.category.id) && <Button type="button" variant="outline" disabled={busy} onClick={() => setCategoryId(String(suggestedCategory.category.id))}>
+                  <span className="min-w-0 break-words text-left">Usar categoria · {[...suggestedCategory.lineage, suggestedCategory.category.name].join(' / ')}</span></Button>}
+              </div>
+            </div>}
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={transfer} disabled={busy} onChange={e => { setTransfer(e.target.checked); if (e.target.checked) setCategoryId(''); else setTransferAccountId(''); }} /> É uma transferência entre minhas contas</label>
           <div className="grid items-end gap-4 md:grid-cols-[minmax(12rem,0.7fr)_minmax(16rem,1.3fr)] lg:grid-cols-[minmax(12rem,0.55fr)_minmax(18rem,1.45fr)_auto]">
             <label className="text-sm font-medium text-text-muted">Data de liquidação *<input required type="date" value={createDate} disabled={busy} onChange={e => setCreateDate(e.target.value)} className={`${fieldClass} mt-1 block min-h-10 w-full`} /></label>
@@ -397,7 +453,7 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
           <div role="region" aria-label="Lista de movimentos do extrato" tabIndex={0} className="min-h-0 flex-1 overflow-auto overscroll-contain"><table className="w-full text-left text-sm"><thead className="sticky top-0 z-10 bg-surface"><tr className="border-b border-border text-text-muted"><th className="relative p-2"><span className="sr-only">Selecionar</span>{!closed && <input ref={selectAllRef} type="checkbox" aria-label="Marcar ou desmarcar todos os movimentos desta página" title={allPageSelected ? 'Desmarcar todos desta página' : 'Marcar todos desta página'} checked={allPageSelected} disabled={busy || loading || !eligibleItems.length} onChange={() => changeSelection(allPageSelected ? [] : eligibleItems)} />}</th><th className="p-2">Data e descrição</th><th className="p-2 text-right">Valor</th><th className="p-2">Situação</th></tr></thead>
             <tbody>{displayedItems.map(item => <tr key={item.id} className={`border-b border-border ${selected.some(s => s.id === item.id) ? 'bg-tone-blue-soft' : ''}`}>
               <td className="p-2">{!item.activeGroupId && !item.ignoredAt && !closed && <input aria-label={`Selecionar ${item.description} em ${bankDate(item.date)}`} type="checkbox" checked={selected.some(s => s.id === item.id)} disabled={busy || loading} onChange={() => toggleItem(item)} />}</td>
-              <td className="max-w-md p-2"><p className="break-words">{item.description}</p><p className="mt-1 text-xs text-text-muted">{bankDate(item.date)}</p></td><td className={`whitespace-nowrap p-2 text-right ${Number(item.amount) > 0 ? 'text-tone-emerald' : ''}`}>{bankCurrency(item.amount)}</td>
+              <td className="max-w-md p-2"><p className="break-words">{item.description}</p><BankOpenFinanceSource item={item} /><p className="mt-1 text-xs text-text-muted">{bankDate(item.date)}</p></td><td className={`whitespace-nowrap p-2 text-right ${Number(item.amount) > 0 ? 'text-tone-emerald' : ''}`}>{bankCurrency(item.amount)}</td>
               <td className="p-2">{item.ignoredAt ? <span className="text-text-muted">Ignorado</span> : item.activeGroupId ? <button className="text-tone-emerald underline" onClick={() => setTab('audit')}>Conciliado</button> : closed ? <span className="text-tone-amber">Para conferir</span> : <BankMovementSearchStatus entry={searchRows[item.id]} disabled={busy} onRetry={() => computedMode ? filteredSearch.recheck([item.id]) : ruleSearch.retry(item.id)} />}
                 {!closed && !item.activeGroupId && <button className="mt-2 block text-xs text-tone-blue underline disabled:opacity-50" disabled={busy || loading}
                   aria-label={`${item.ignoredAt ? 'Voltar a conferir' : 'Ignorar'} ${item.description} em ${bankDate(item.date)}`}
@@ -413,7 +469,8 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
             <h2 className="font-semibold">Sugestões de correspondência</h2>
             <InfoModalButton modalTitle="Sobre as sugestões de correspondência" buttonLabel="Ajuda sobre as sugestões de correspondência">
               <p>{searchAsGroup ? 'A busca considera a soma dos movimentos selecionados, usando apenas as regras.' : 'As regras buscam automaticamente cada movimento. Selecionar um item apenas mostra as sugestões disponíveis.'}</p>
-              <p>Se as sugestões não forem adequadas, selecione um único movimento e clique em “Sugerir com IA”. A IA só é consultada após esse clique e avalia os candidatos encontrados, independentemente da confiabilidade. Sem candidatos, use a busca manual.</p>
+              {selected.some(item => item.openFinance) ? <p>Para movimentos do Open Finance, use o histórico do Cash ou a busca manual. A consulta à IA fica desativada.</p>
+                : <p>Se as sugestões não forem adequadas, selecione um único movimento e clique em “Sugerir com IA”. A IA só é consultada após esse clique e avalia os candidatos encontrados, independentemente da confiabilidade. Sem candidatos, use a busca manual.</p>}
               <p>A confiabilidade indica a força dos critérios, não uma garantia de acerto.</p>
             </InfoModalButton>
           </div>
@@ -422,7 +479,7 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
           {!groupAllowed && <p className="mb-3 text-sm text-text-muted">Para vincular manualmente ou criar um único lançamento, selecione até 20 movimentos de entrada ou até 20 de saída.</p>}
           <div className="mb-4 flex flex-wrap gap-2">
             <Button disabled={busy || suggesting || (searchAsGroup && !groupAllowed)} onClick={() => void suggest()}>{suggesting && !usingAi ? `Buscando… ${searchProgress}/${selected.length}` : 'Buscar correspondências'}</Button>
-            {selected.length === 1 && <Button variant="outline" disabled={busy || suggesting || !canRequestAi} onClick={() => void suggest(true)}>{suggesting && usingAi ? 'Consultando IA…' : 'Sugerir com IA'}</Button>}
+            {selected.length === 1 && !selected[0].openFinance && <Button variant="outline" disabled={busy || suggesting || !canRequestAi} onClick={() => void suggest(true)}>{suggesting && usingAi ? 'Consultando IA…' : 'Sugerir com IA'}</Button>}
           </div>
           {!searchAsGroup && selected.some(item => !searchRows[item.id] || ['queued', 'searching'].includes(searchRows[item.id].status)) && <p role="status" className="mb-3 text-sm text-tone-blue">Buscando movimentos selecionados… Você já pode conferir as sugestões disponíveis.</p>}
           {!results.length && groupAllowed && <div className="mb-3 flex flex-wrap gap-2"><Button variant="outline" disabled={busy} onClick={() => setTab('transactions')}>Buscar lançamento manualmente</Button><Button variant="outline" disabled={busy} onClick={() => void beginCreate()}>Registrar lançamento faltante</Button></div>}
@@ -451,12 +508,12 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
         <Pagination page={transactionPage} total={transactions.total} size={50} disabled={busy || loading} onChange={setTransactionPage} />
       </Card>}
       {tab === 'audit' && <div className="space-y-4">
-        <Card headerTitle="Meses e arquivos importados">
+        <Card headerTitle="Meses e extratos importados">
           <div className="mb-4 flex flex-wrap gap-2">{data.history.map(h => <button key={h.id} disabled={busy} className={`${fieldClass} ${h.month === month ? 'border-blue-500' : ''}`} onClick={() => onMonthChange(h.month)}>{h.month.split('-').reverse().join('/')} · {h.status === 'COMPLETED' ? 'Concluído' : 'Em andamento'}</button>)}</div>
           {data.imports.map(file => <div key={file.id} className="border-t border-border py-3 text-sm"><p>{file.fileName} · {file.bank} · {bankTimestamp(file.createdAt)}</p>
-            {file.metadata.closingBalance !== null && <p className="mt-1 text-text-muted">Saldo final informado no arquivo: {bankCurrency(file.metadata.closingBalance)}{file.metadata.balanceDate ? ` em ${bankDate(file.metadata.balanceDate)}` : ''}.</p>}
+            {file.metadata.closingBalance !== null && <p className="mt-1 text-text-muted">Saldo de referência do extrato · {bankCurrency(file.metadata.closingBalance)}{file.metadata.balanceDate ? ` em ${bankDate(file.metadata.balanceDate)}` : ''}.</p>}
           </div>)}
-          <p className="mt-3 text-xs text-text-muted">Os saldos do arquivo são referências históricas. A conciliação verifica os vínculos dos movimentos do mês.</p>
+          <p className="mt-3 text-xs text-text-muted">Os saldos do extrato são referências históricas. A conciliação verifica os vínculos dos movimentos do mês.</p>
         </Card>
         <Card headerTitle="Histórico de correspondências" headerSubtitle="Desfazer libera o vínculo para nova revisão e mantém o lançamento financeiro.">
           {audit?.groups.map(group => <div key={group.id} className="mb-3 rounded border border-border p-4">

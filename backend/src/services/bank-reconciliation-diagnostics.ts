@@ -53,8 +53,8 @@ export async function bankReconciliationDiagnostics(context: BankContext, accoun
     const cashClosing = future !== null && !conflicting ? account.balance.minus(future) : null;
     const statementClosing = latest && !conflicting ? latest.amount : null;
     const warnings = [
-      ...(!latest ? ['O extrato não informa um saldo final com data dentro deste mês. Importe um arquivo com essa informação para comparar os saldos.'] : []),
-      ...(conflicting ? ['Há saldos diferentes nos arquivos para a mesma data. Confira os extratos antes de comparar.'] : []),
+      ...(!latest ? ['O extrato não informa um saldo final com data dentro deste mês. Para comparar os saldos, importe um extrato com essa informação.'] : []),
+      ...(conflicting ? ['Há saldos diferentes nos extratos para a mesma data. Confira a origem de cada saldo antes de comparar.'] : []),
       ...(restricted ? ['Há lançamentos com acesso restrito. O saldo histórico e o total do Cash sem vínculo não podem ser calculados com seu acesso.'] : []),
       'O saldo do Cash no corte é reconstituído com os registros atuais, incluindo ajustes de saldo e movimentos internos. O saldo inicial e períodos anteriores também podem explicar diferenças.',
       'Os totais sem vínculo são do mês inteiro. Não representam, por si só, a causa da diferença de saldo.'

@@ -1,0 +1,41 @@
+---
+title: Pluggy Passport no Zenit Cash
+slug: /docs/integrations/pluggy-passport
+type: setup-guide
+audience: dev
+visibility: internal
+status: active
+owner: engineering
+last_reviewed: 2026-12-24
+summary: Configuração do acesso pessoal de leitura ao Pluggy Passport para saldos e extratos bancários no Cash.
+---
+
+# Pluggy Passport no Zenit Cash
+
+Este conector atende **um titular em um espaço do Cash por instalação do backend**. Use com contas próprias, em ambiente pessoal, conforme as [condições do Passport](https://www.pluggy.ai/passport). A oferta comercial a terceiros depende de outro contrato e da análise das respectivas obrigações.
+
+## Configuração
+
+1. Aplique a migração `20261224100000_cash_open_finance` no banco de destino autorizado. Na raiz do Zenit, use `npm --workspace backend run prisma:generate` e `npm --workspace backend run prisma:deploy` após conferir o destino e as migrações pendentes. Em testes locais siga o [guia de integração](../operations/testing/backend-local-integration-testing-guide.md).
+2. No [Passport](https://passport.pluggy.ai/acesso-api), selecione cada conexão autorizada. Para cada uma com o estado **Disponível na API**, copie o `itemId` no botão correspondente. Confira o [guia de acesso pessoal](https://docs.pluggy.ai/pt/docs/guides/meu-pluggy-personal-use).
+3. No Cash, selecione o espaço correto e abra **Meu perfil → Identificadores para integrações**. Use os dois IDs exibidos ali. Configure as cinco variáveis no ambiente privado do processo do backend ou em `backend/.env` local, ignorado pelo Git. Mantenha o segredo fora do frontend, de logs, de capturas de tela, de arquivos rastreados e de variáveis `NEXT_PUBLIC_*`.
+4. Reinicie o backend. Em **Contas → Open Finance**, escolha a conta local e confirme a correspondente no Passport. Veja [como conciliar](../help/zenit-cash/reconciliation-guide.md).
+
+| Variável | Valor |
+| --- | --- |
+| `PLUGGY_USER_ID` | ID numérico de User do titular no Cash |
+| `PLUGGY_COMPANY_ID` | ID de Company do espaço autorizado na associação UserCompany |
+| `PLUGGY_CLIENT_ID` | Client ID do acesso pessoal |
+| `PLUGGY_CLIENT_SECRET` | Client Secret do mesmo acesso |
+| `PLUGGY_ITEM_IDS` | Um ou mais itemIds da seção Conexões na API separados por vírgula |
+
+A relação UserCompany contém os dois IDs internos. Confira o titular e o espaço no ambiente escolhido. A ausência de configuração desabilita o painel. O backend valida o acesso ao aplicativo Cash, as permissões da conta e o vínculo com o titular. A listagem local de vínculos não chama a Pluggy. Para adicionar outro banco, libere a conexão no Passport e inclua o novo itemId na lista. A autorização usa o mesmo par de credenciais.
+
+## Limites e validação
+
+- Apenas contas bancárias em reais dos tipos corrente e poupança. Sem pagamentos, webhooks, tarefas periódicas, iniciação de Pix ou importação de fatura de cartão por API. A sincronização interna do Passport tem sua própria periodicidade.
+- O [saldo em tempo real](https://docs.pluggy.ai/pt/docs/products/real-time-balance) depende do conector. O painel diferencia o saldo salvo pela Pluggy da resposta direta e informa o instante da consulta. O saldo atual não comprova um fechamento anterior. Para uma data passada, a referência depende do saldo da última transação do dia informado pelo provedor.
+- A [consulta de transações](https://docs.pluggy.ai/pt/reference/transaction/transactions-list-by-cursor) traz até 5.000 movimentos efetivados por mês. A confirmação relê a origem e compara a seleção com a prévia. Se houver divergência, faça nova consulta. A prévia isolada não grava movimentos. Importar salva apenas os itens selecionados para conciliação e seus dados de origem.
+- As decisões confirmadas de um movimento para um lançamento fornecem exemplos para sugestões locais. A categoria e o estabelecimento podem estar ausentes. A descrição de origem, a categoria externa, o estabelecimento e o tipo de operação são preservados quando disponíveis. A decisão vigente é obtida pelo vínculo com o lançamento do Cash. Desfazer a conciliação remove o exemplo. O parecer externo de IA da conciliação fica desativado para itens desta origem.
+- Para o primeiro teste pessoal, escolha um mês já conferido por OFX. Compare datas, valores, duplicatas, descrições e saldo de referência na prévia antes de importar. Consulte um mês fechado sem reabri-lo. Se a autorização vencer, confira a renovação no Passport e revalide os IDs. Um vínculo com histórico de outra conta externa é bloqueado.
+- Desvincular no Cash remove a associação e a última consulta de saldo. Os movimentos importados permanecem no histórico da conta. Revogue o acesso no Passport para interromper o uso das credenciais. Para desligar a integração no servidor, remova as variáveis e reinicie o backend.

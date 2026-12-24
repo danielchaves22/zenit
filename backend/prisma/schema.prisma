@@ -680,6 +680,7 @@ model UserCompany {
   user      User    @relation(fields: [userId], references: [id])
   company   Company @relation(fields: [companyId], references: [id])
   openFinanceLinks CashOpenFinanceLink[]
+  openFinanceConnections CashOpenFinanceConnection[]
 
   @@unique([userId, companyId])
   @@index([companyId, isCompanyOwner])
@@ -952,7 +953,20 @@ model BankReconciliation {
   @@unique([accountId, month])
 }
 
-// The Passport belongs to one user in one workspace. No API credentials in the database.
+// One Passport item can expose multiple bank accounts. No API credentials in the database.
+model CashOpenFinanceConnection {
+  id         Int                   @id @default(autoincrement())
+  userId     Int
+  companyId  Int
+  member     UserCompany           @relation(fields: [userId, companyId], references: [userId, companyId], onDelete: Cascade)
+  itemId     String
+  bankName   String
+  createdAt  DateTime              @default(now())
+  links      CashOpenFinanceLink[]
+
+  @@unique([userId, companyId, itemId])
+}
+
 model CashOpenFinanceLink {
   id              Int              @id @default(autoincrement())
   accountId       Int              @unique
@@ -962,6 +976,7 @@ model CashOpenFinanceLink {
   member          UserCompany      @relation(fields: [userId, companyId], references: [userId, companyId], onDelete: Cascade)
   remoteAccountId String           @unique
   itemId          String
+  connection      CashOpenFinanceConnection @relation(fields: [userId, companyId, itemId], references: [userId, companyId, itemId], onDelete: NoAction, onUpdate: NoAction)
   bankCode        String?
   bankName        String
   maskedNumber    String?

@@ -16,10 +16,10 @@ Este conector atende **um titular em um espaço do Cash por instalação do back
 
 ## Configuração
 
-1. Aplique a migração `20261224100000_cash_open_finance` no banco de destino autorizado. Na raiz do Zenit, use `npm --workspace backend run prisma:generate` e `npm --workspace backend run prisma:deploy` após conferir o destino e as migrações pendentes. Em testes locais siga o [guia de integração](../operations/testing/backend-local-integration-testing-guide.md).
+1. Aplique as migrações `20261224100000_cash_open_finance` e `20261224113000_cash_open_finance_connections` no banco de destino autorizado. Na raiz do Zenit, use `npm --workspace backend run prisma:generate` e `npm --workspace backend run prisma:deploy` após conferir o destino e as migrações pendentes. Em testes locais siga o [guia de integração](../operations/testing/backend-local-integration-testing-guide.md).
 2. No [Passport](https://passport.pluggy.ai/acesso-api), selecione cada conexão autorizada. Para cada uma com o estado **Disponível na API**, copie o `itemId` no botão correspondente. Confira o [guia de acesso pessoal](https://docs.pluggy.ai/pt/docs/guides/meu-pluggy-personal-use).
-3. No Cash, selecione o espaço correto e abra **Meu perfil → Identificadores para integrações**. Use os dois IDs exibidos ali. Configure as cinco variáveis no ambiente privado do processo do backend ou em `backend/.env` local, ignorado pelo Git. Mantenha o segredo fora do frontend, de logs, de capturas de tela, de arquivos rastreados e de variáveis `NEXT_PUBLIC_*`.
-4. Reinicie o backend. Em **Contas → Open Finance**, escolha a conta local e confirme a correspondente no Passport. Veja [como conciliar](../help/zenit-cash/reconciliation-guide.md).
+3. No Cash, selecione o espaço correto e abra **Meu perfil → Identificadores para integrações**. Use os dois IDs exibidos ali. Configure as quatro variáveis no ambiente privado do processo do backend ou em `backend/.env` local, ignorado pelo Git. Mantenha o segredo fora do frontend, de logs, de capturas de tela, de arquivos rastreados e de variáveis `NEXT_PUBLIC_*`.
+4. Reinicie o backend. Em **Contas → Open Finance → Adicionar conexão**, cadastre cada `itemId` uma vez. O servidor consulta a conexão com as credenciais do titular e grava no banco apenas os dados de identificação da conexão que oferece contas elegíveis. Escolha a conta local e confirme a correspondente no Passport. Veja [como conciliar](../help/zenit-cash/reconciliation-guide.md).
 
 | Variável | Valor |
 | --- | --- |
@@ -27,9 +27,14 @@ Este conector atende **um titular em um espaço do Cash por instalação do back
 | `PLUGGY_COMPANY_ID` | ID de Company do espaço autorizado na associação UserCompany |
 | `PLUGGY_CLIENT_ID` | Client ID do acesso pessoal |
 | `PLUGGY_CLIENT_SECRET` | Client Secret do mesmo acesso |
-| `PLUGGY_ITEM_IDS` | Um ou mais itemIds da seção Conexões na API separados por vírgula |
 
-A relação UserCompany contém os dois IDs internos. Confira o titular e o espaço no ambiente escolhido. A ausência de configuração desabilita o painel. O backend valida o acesso ao aplicativo Cash, as permissões da conta e o vínculo com o titular. A listagem local de vínculos não chama a Pluggy. Para adicionar outro banco, libere a conexão no Passport e inclua o novo itemId na lista. A autorização usa o mesmo par de credenciais.
+A relação UserCompany contém os dois IDs internos. Confira o titular e o espaço no ambiente escolhido. A ausência de configuração desabilita o painel. O backend valida o acesso ao aplicativo Cash, as permissões da conta e o vínculo com o titular. A listagem local de vínculos não chama a Pluggy. Outro titular precisaria de autorização própria. Ampliar o acesso a estas credenciais compartilharia os dados pessoais do titular.
+
+## Conexões e contas
+
+O Passport pessoal [não permite listar os itens do time por API](https://docs.pluggy.ai/pt/docs/get-started/faq). Uma conexão pode oferecer várias [contas](https://docs.pluggy.ai/pt/reference/account/accounts-list). A tabela `CashOpenFinanceConnection` separa as conexões por usuário e espaço. As restrições de unicidade de `CashOpenFinanceLink` garantem um único vínculo por conta do Cash e por ID de conta da Pluggy, inclusive em confirmações simultâneas.
+
+A migração preserva as conexões que já têm vínculos. A versão atual ignora a antiga variável `PLUGGY_ITEM_IDS`. Cadastre na tela as conexões que só estavam nessa variável. Bancos novos usam as mesmas credenciais pessoais e dispensam novo deploy. Para remover uma conexão do Cash, desfaça antes seus vínculos. O histórico de conciliação permanece na conta.
 
 ## Limites e validação
 

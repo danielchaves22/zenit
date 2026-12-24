@@ -10,6 +10,8 @@ import {
   listLinks,
   OpenFinanceError,
   options,
+  registerConnection,
+  removeConnection,
   unlink
 } from '../services/open-finance-access';
 import { importStatement, previewStatement } from '../services/open-finance-statement';
@@ -44,7 +46,18 @@ function endpoint(run: (context: BankContext, body: unknown) => Promise<unknown>
       if (error instanceof PluggyError) return res.status(502).json({ error: error.message });
       if (error instanceof z.ZodError)
         return res.status(400).json({ error: 'Confira a conta, o mês e os movimentos selecionados.' });
-      if (error instanceof Error && 'code' in error && ['P2002', 'P2025', 'P2034'].includes(String(error.code))) {
+      if (error instanceof Error && 'code' in error && error.code === 'P2002' && req.path.endsWith('/link')) {
+        return res
+          .status(409)
+          .json({
+            error: 'Uma das contas já está vinculada. Desvincule a conta anterior antes de criar outro vínculo.'
+          });
+      }
+      if (
+        error instanceof Error &&
+        'code' in error &&
+        ['P2002', 'P2003', 'P2025', 'P2034'].includes(String(error.code))
+      ) {
         return res
           .status(409)
           .json({ error: 'Já existe um vínculo ou os dados mudaram. Atualize a tela e confira.' });
@@ -61,8 +74,6 @@ router.use((_req, res, next) => {
 router.use(requireFeaturePermission('FINANCIAL_ACCOUNTS'));
 router.get('/links', endpoint(listLinks));
 router.use(
-  '/accounts/:id',
-  requireAccountAccess(),
   rateLimit({
     windowMs: 60_000,
     max: 30,
@@ -72,6 +83,20 @@ router.use(
     message: { error: 'Aguarde um minuto antes de consultar novamente.' }
   })
 );
+router.post(
+  '/connections',
+  endpoint((owner, body) =>
+    registerConnection(
+      owner,
+      z.object({ itemId: z.string().trim().uuid().toLowerCase() }).strict().parse(body).itemId
+    )
+  )
+);
+router.delete(
+  '/connections/:id',
+  endpoint((owner) => removeConnection(owner, owner.accountId))
+);
+router.use('/accounts/:id', requireAccountAccess());
 router.post('/accounts/:id/options', endpoint(options));
 router.post(
   '/accounts/:id/link',

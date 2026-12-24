@@ -3,9 +3,17 @@ import request from 'supertest';
 import express from 'express';
 import financialRoutes from '../../src/routes/financial.routes';
 import Bank, { BankContext } from '../../src/services/bank-reconciliation.service';
-import { PluggyAccount, PluggyClient, PluggyMovement } from '../../src/services/pluggy-client';
+import { PluggyAccount, PluggyClient, PluggyError, PluggyMovement } from '../../src/services/pluggy-client';
 import { previewStatement, importStatement } from '../../src/services/open-finance-statement';
-import { checkBalance, linkAccount, listLinks, options, unlink } from '../../src/services/open-finance-access';
+import {
+  checkBalance,
+  linkAccount,
+  listLinks,
+  options,
+  registerConnection,
+  removeConnection,
+  unlink
+} from '../../src/services/open-finance-access';
 import { bradescoOfx, nubankCsv } from '../fixtures/bank-statements';
 
 jest.mock('../../src/services/cache.service', () => ({
@@ -21,13 +29,21 @@ const db = new PrismaClient();
 const month = '2026-08';
 const source: PluggyAccount = {
   id: 'account-1',
-  itemId: 'item-1',
+  itemId: '4f101779-9397-4fce-9485-e3a984521997',
   name: 'Conta corrente',
   bankName: 'Nubank',
   bankCode: '260',
   number: '12345-6',
   type: 'CHECKING',
   currency: 'BRL'
+};
+const caixa: PluggyAccount = {
+  ...source,
+  id: 'account-2',
+  itemId: '7d851c86-7cf5-47fb-b4a3-d851233f2104',
+  bankName: 'Caixa Econômica Federal',
+  bankCode: '104',
+  number: '98765-4'
 };
 const movement = (id: string, values: Partial<PluggyMovement> = {}): PluggyMovement => ({
   id,
@@ -44,13 +60,14 @@ const movement = (id: string, values: Partial<PluggyMovement> = {}): PluggyMovem
   ...values
 });
 const previousEnv = { ...process.env };
-let c: BankContext, categoryId: number, otherId: number;
+let c: BankContext, categoryId: number, otherId: number, connectionId: number;
 let rows: PluggyMovement[];
 const accounts = jest.spyOn(PluggyClient.prototype, 'listAccounts');
 const balance = jest.spyOn(PluggyClient.prototype, 'getBalance');
 const movements = jest.spyOn(PluggyClient.prototype, 'getTransactions');
 
 beforeAll(async () => {
+  jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected remote request'));
   const company = await db.company.create({
     data: { name: 'Teste Passport', code: Number('7' + String(Date.now()).slice(-7)) }
   });
@@ -85,9 +102,9 @@ beforeAll(async () => {
     PLUGGY_CLIENT_ID: 'client-test',
     PLUGGY_CLIENT_SECRET: 'test-only',
     PLUGGY_USER_ID: String(userId),
-    PLUGGY_COMPANY_ID: String(companyId),
-    PLUGGY_ITEM_IDS: source.itemId
+    PLUGGY_COMPANY_ID: String(companyId)
   });
+  delete process.env.PLUGGY_ITEM_IDS;
 });
 
 afterAll(async () => {
@@ -107,6 +124,10 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await db.cashOpenFinanceLink.deleteMany({ where: { companyId: c.companyId } });
+  await db.cashOpenFinanceConnection.deleteMany({ where: { companyId: c.companyId } });
+  const { userId, companyId } = c;
+  const { itemId, bankName } = source;
+  connectionId = (await db.cashOpenFinanceConnection.create({ data: { userId, companyId, itemId, bankName } })).id;
   await db.bankReconciliation.deleteMany({ where: { accountId: c.accountId } });
   await db.bankStatementItem.deleteMany({ where: { accountId: c.accountId } });
   await db.bankStatementImport.deleteMany({ where: { accountId: c.accountId } });
@@ -133,24 +154,35 @@ async function importNew() {
   );
 }
 const local = () => db.financialAccount.findUniqueOrThrow({ where: { id: c.accountId } });
+const app = express();
+app.use(express.json());
+app.use(
+  '/financial',
+  (req, _res, next) => {
+    req.user = { ...c, role: 'ADMIN', appKey: req.headers['x-other'] ? 'ZENIT_BIZZ' : 'ZENIT_CASH' };
+    next();
+  },
+  financialRoutes
+);
+const path = '/financial/open-finance';
+const connectionsPath = path + '/connections';
+const register = (itemId: string) => request(app).post(connectionsPath).send({ itemId });
 
 it('hides Passport from other users, workspaces and apps before making any remote call', async () => {
   const other = { ...c, userId: c.userId + 1 };
   await expect(listLinks(other)).resolves.toEqual({ enabled: false, links: [] });
+  for (const owner of [other, { ...c, companyId: c.companyId + 1 }]) {
+    await expect(registerConnection(owner, caixa.itemId)).rejects.toMatchObject({ status: 403 });
+    await expect(removeConnection(owner, connectionId)).rejects.toMatchObject({ status: 403 });
+  }
   await expect(options(other)).rejects.toMatchObject({ status: 403 });
   await expect(options({ ...c, companyId: c.companyId + 1 })).rejects.toMatchObject({ status: 403 });
   await expect(options({ ...c, accountId: 2147483647 })).rejects.toMatchObject({ status: 403 });
-  const app = express();
-  app.use(express.json());
-  app.use(
-    '/financial',
-    (req, _res, next) => {
-      req.user = { ...c, role: 'ADMIN', appKey: req.headers['x-other'] ? 'ZENIT_BIZZ' : 'ZENIT_CASH' };
-      next();
-    },
-    financialRoutes
-  );
-  const path = '/financial/open-finance';
+  await register(caixa.itemId).set('x-other', 'yes').expect(403);
+  await request(app)
+    .delete(connectionsPath + '/' + connectionId)
+    .set('x-other', 'yes')
+    .expect(403);
   await request(app)
     .get(path + '/links')
     .set('x-other', 'yes')
@@ -158,7 +190,11 @@ it('hides Passport from other users, workspaces and apps before making any remot
   await request(app)
     .get(path + '/links')
     .expect('Cache-Control', /no-store/)
-    .expect(200, { enabled: true, links: [] });
+    .expect(200, {
+      enabled: true,
+      links: [],
+      connections: [{ id: connectionId, bankName: source.bankName, linkedCount: 0 }]
+    });
   const base = path + '/accounts/' + c.accountId;
   await request(app)
     .post(base + '/link')
@@ -169,7 +205,8 @@ it('hides Passport from other users, workspaces and apps before making any remot
     .post(base + '/options')
     .send({})
     .expect(200);
-  expect(JSON.stringify(body)).not.toMatch(/12345|account-1|item-1|test-only/);
+  expect(JSON.stringify(body)).not.toMatch(/12345-6|account-1|test-only/);
+  expect(JSON.stringify(body)).not.toContain(source.itemId);
   await request(app)
     .post(base + '/link')
     .send({ key: body.accounts[0].key })
@@ -198,6 +235,128 @@ it('hides Passport from other users, workspaces and apps before making any remot
   await request(app)
     .delete(base + '/link')
     .expect(200);
+});
+
+it('requires personal credentials and rejects malformed, inaccessible or mismatched connections', async () => {
+  const original = process.env.PLUGGY_CLIENT_SECRET!;
+  try {
+    delete process.env.PLUGGY_CLIENT_SECRET;
+    await expect(listLinks(c)).resolves.toEqual({ enabled: false, links: [] });
+    await register(caixa.itemId).expect(403);
+    await request(app)
+      .delete(connectionsPath + '/' + connectionId)
+      .expect(403);
+  } finally {
+    process.env.PLUGGY_CLIENT_SECRET = original;
+  }
+  await register('not-an-item').expect(400);
+  expect(accounts).not.toHaveBeenCalled();
+  accounts.mockRejectedValueOnce(new PluggyError('Acesso indisponível.'));
+  await register(caixa.itemId).expect(502);
+  // The mock returns the Nubank account for a Caixa item. Never register a different origin.
+  await register(caixa.itemId).expect(400);
+  expect(await db.cashOpenFinanceConnection.count({ where: { companyId: c.companyId } })).toBe(1);
+});
+
+it('registers two Passport items once, links them independently and protects connections in use', async () => {
+  await db.cashOpenFinanceConnection.deleteMany({ where: { companyId: c.companyId } });
+  await request(app)
+    .get(path + '/links')
+    .expect(200, { enabled: true, links: [], connections: [] });
+  expect(accounts).not.toHaveBeenCalled();
+  accounts.mockResolvedValueOnce([source]).mockResolvedValueOnce([caixa]);
+  const first = (await register(source.itemId).expect(200)).body;
+  const second = (await register(caixa.itemId).expect(200)).body;
+  expect(first).toEqual({ id: expect.any(Number), bankName: source.bankName, linkedCount: 0 });
+  expect(second).toEqual({ id: expect.any(Number), bankName: caixa.bankName, linkedCount: 0 });
+  await register(caixa.itemId).expect(200, second);
+  expect(accounts).toHaveBeenCalledTimes(2);
+  expect((await listLinks(c)).links).toHaveLength(0);
+  expect(balance).not.toHaveBeenCalled();
+  expect(movements).not.toHaveBeenCalled();
+
+  const both = () => accounts.mockResolvedValueOnce([source]).mockResolvedValueOnce([caixa]);
+  both();
+  const available = (await options(c)).accounts;
+  expect(available.map((a) => a.bankName).sort()).toEqual([caixa.bankName, source.bankName]);
+  const other = { ...c, accountId: otherId };
+  for (const [context, conn] of [
+    [c, first],
+    [other, second]
+  ] as const) {
+    both();
+    const option = available.find((a) => a.bankName === conn.bankName)!;
+    await expect(linkAccount(context, option.key)).resolves.toMatchObject({ connectionId: conn.id });
+    await checkBalance(context);
+  }
+  expect(balance.mock.calls).toEqual([
+    [source.id, source.itemId],
+    [caixa.id, caixa.itemId]
+  ]);
+  const linked = (
+    await request(app)
+      .get(path + '/links')
+      .expect(200)
+  ).body;
+  expect(linked.connections).toEqual(expect.arrayContaining([first, second].map((x) => ({ ...x, linkedCount: 1 }))));
+  expect(linked.links).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ accountId: c.accountId, connectionId: first.id }),
+      expect.objectContaining({ accountId: otherId, connectionId: second.id })
+    ])
+  );
+  const target = connectionsPath + '/' + second.id;
+  await request(app).delete(target).expect(409);
+  await unlink(other);
+  await request(app).delete(target).expect(200, { ok: true });
+  expect((await listLinks(c)).connections).toEqual([{ ...first, linkedCount: 1 }]);
+  await checkBalance(c);
+  expect(balance).toHaveBeenLastCalledWith(source.id, source.itemId);
+});
+
+it('offers each account from one item separately and marks only the linked one as taken', async () => {
+  accounts.mockResolvedValue([source, { ...source, id: 'another-account', number: '54321-0' }]);
+  const other = { ...c, accountId: otherId };
+  const before = (await options(c)).accounts;
+  expect(before).toHaveLength(2);
+  const selected = before.find((a) => a.maskedNumber?.endsWith('3456'))!;
+  await linkAccount(c, selected.key);
+  const after = (await options(other)).accounts;
+  expect(after.filter((a) => a.linked).map((a) => a.key)).toEqual([selected.key]);
+  await expect(linkAccount(other, after.find((a) => !a.linked)!.key)).resolves.toMatchObject({ connectionId });
+  expect((await listLinks(c)).connections).toEqual([{ id: connectionId, bankName: source.bankName, linkedCount: 2 }]);
+});
+
+it('keeps another institution available when one Passport connection is down', async () => {
+  accounts.mockResolvedValueOnce([caixa]);
+  await register(caixa.itemId).expect(200);
+  accounts.mockRejectedValueOnce(new PluggyError('Indisponível.')).mockResolvedValueOnce([caixa]);
+  const result = await options(c);
+  expect(result.unavailable).toEqual([source.bankName]);
+  expect(result.accounts.map((a) => a.bankName)).toEqual([caixa.bankName]);
+});
+
+it('allows only one Cash account to claim a Passport account even with simultaneous confirmations', async () => {
+  const { key } = (await options(c)).accounts[0];
+  const ids = [c.accountId, otherId];
+  const responses = await Promise.all(
+    ids.map((id) =>
+      request(app)
+        .post(path + '/accounts/' + id + '/link')
+        .send({ key })
+    )
+  );
+  expect(responses.map((res) => res.status).sort()).toEqual([200, 409]);
+  const winner = ids[responses.findIndex((res) => res.status === 200)];
+  const links = await db.cashOpenFinanceLink.findMany({ where: { remoteAccountId: source.id } });
+  expect(links.map((link) => link.accountId)).toEqual([winner]);
+  accounts.mockResolvedValue([{ ...source, id: 'second-passport-account' }]);
+  const second = (await options({ ...c, accountId: winner })).accounts[0];
+  await request(app)
+    .post(path + '/accounts/' + winner + '/link')
+    .send({ key: second.key })
+    .expect(409);
+  expect(await db.cashOpenFinanceLink.count({ where: { accountId: winner, remoteAccountId: source.id } })).toBe(1);
 });
 
 it('checks number and bank, prevents duplicate bindings and never changes a Cash balance', async () => {

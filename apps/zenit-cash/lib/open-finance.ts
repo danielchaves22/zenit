@@ -2,6 +2,7 @@ import api from '@/lib/api';
 import { getErrorStatus } from '@/lib/http-error';
 
 export const openFinanceBase = '/financial/open-finance';
+export const openFinanceConnectionsPath = `${openFinanceBase}/connections`;
 export const openFinanceAccountPath = (id: number | string) => `${openFinanceBase}/accounts/${id}`;
 
 export interface OpenFinanceBalance {
@@ -17,9 +18,16 @@ export interface OpenFinanceBalance {
 
 export interface OpenFinanceLink {
   accountId: number;
+  connectionId?: number;
   bankName: string;
   maskedNumber: string | null;
   balance: OpenFinanceBalance | null;
+}
+
+export interface OpenFinanceConnection {
+  id: number;
+  bankName: string;
+  linkedCount: number;
 }
 
 export interface OpenFinanceOption {
@@ -34,6 +42,7 @@ export interface OpenFinanceOption {
 export interface OpenFinanceLinks {
   enabled: boolean;
   links: OpenFinanceLink[];
+  connections?: OpenFinanceConnection[];
 }
 
 // Only reads Cash's local configuration. All requests to the bank require an explicit action.

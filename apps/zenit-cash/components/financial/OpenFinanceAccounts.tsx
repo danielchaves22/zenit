@@ -6,9 +6,10 @@ import { bankCurrency, bankTimestamp } from '@/lib/bank-reconciliation';
 import { getErrorMessage, getErrorStatus } from '@/lib/http-error';
 import {
   getOpenFinanceLinks, openFinanceAccountPath,
-  OpenFinanceBalance, OpenFinanceLink, OpenFinanceOption
+  OpenFinanceBalance, OpenFinanceConnection, OpenFinanceLink, OpenFinanceOption
 } from '@/lib/open-finance';
 import { getAccountTypeLabel } from '@/utils/accounts';
+import { OpenFinanceConnections } from './OpenFinanceConnections';
 
 interface CashAccount {
   id: number;
@@ -52,10 +53,13 @@ function BalanceComparison({ balance, account }: { balance: OpenFinanceBalance; 
   );
 }
 
-type EditState = { id: number; kind: 'unlink' } | { id: number; kind: 'link'; options: OpenFinanceOption[]; key: string };
+type EditState = { id: number; kind: 'unlink' } |
+  { id: number; kind: 'link'; options: OpenFinanceOption[]; unavailable: string[]; key: string };
 
 export function OpenFinanceAccounts({ accounts }: { accounts: CashAccount[] }) {
   const [links, setLinks] = useState<OpenFinanceLink[] | null>(null);
+  const [connections, setConnections] = useState<OpenFinanceConnection[]>();
+  const [editingConnection, setEditingConnection] = useState(false);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [edit, setEdit] = useState<EditState | null>(null);
@@ -76,7 +80,10 @@ export function OpenFinanceAccounts({ accounts }: { accounts: CashAccount[] }) {
     controller.current = request;
     setFailed(false);
     getOpenFinanceLinks(request.signal).then(data => {
-      if (!request.signal.aborted && data?.enabled) setLinks(data.links);
+      if (!request.signal.aborted && data?.enabled) {
+        setLinks(data.links);
+        setConnections(data.connections);
+      }
     }).catch(error => {
       if (!request.signal.aborted && getErrorStatus(error) !== 403) setFailed(true);
     });
@@ -92,7 +99,7 @@ export function OpenFinanceAccounts({ accounts }: { accounts: CashAccount[] }) {
   if (!links) return null;
   const rows = accounts.map(account => ({ account, link: links.find(l => l.accountId === account.id) }))
     .filter(({ account, link }) => link || eligible(account));
-  if (!rows.length) return null;
+  if (!rows.length && !connections?.length) return null;
   const canCheck = rows.filter(({ account, link }) => link && eligible(account));
   const linkedCount = rows.filter(row => row.link).length;
 
@@ -123,25 +130,34 @@ export function OpenFinanceAccounts({ accounts }: { accounts: CashAccount[] }) {
 
   function chooseAccount(id: number) {
     return run(id, async (base, signal) => {
-      const { data } = await api.post<{ accounts: OpenFinanceOption[] }>(`${base}/options`, {}, { signal });
-      setEdit({ id, kind: 'link', options: data.accounts, key: '' });
+      const { data } = await api.post<{ accounts: OpenFinanceOption[]; unavailable?: string[] }>(`${base}/options`, {}, { signal });
+      setEdit({ id, kind: 'link', options: data.accounts, unavailable: data.unavailable || [], key: '' });
     });
+  }
+
+  function adjustLinkedCount(connectionId: number | undefined, delta: number) {
+    if (connectionId === undefined) return;
+    setConnections(prev => prev?.map(c => c.id === connectionId
+      ? { ...c, linkedCount: Math.max(0, c.linkedCount + delta) } : c));
   }
 
   function confirm(change: EditState) {
     return run(change.id, async (base, signal) => {
       if (change.kind === 'unlink') {
         await api.delete(`${base}/link`, { signal });
+        adjustLinkedCount(links?.find(link => link.accountId === change.id)?.connectionId, -1);
         setLinks(prev => prev && prev.filter(link => link.accountId !== change.id));
       } else {
         const { data } = await api.post<OpenFinanceLink>(`${base}/link`, { key: change.key }, { signal });
+        adjustLinkedCount(data.connectionId, 1);
         setLinks(prev => prev && [...prev, data]);
       }
       setEdit(null);
     });
   }
 
-  const locked = !!edit || busy.length > 0;
+  const accountBusy = !!edit || busy.length > 0;
+  const locked = accountBusy || editingConnection;
   return (
     <details className="group mb-5 rounded-xl border border-border bg-surface text-text">
       <summary className="flex cursor-pointer list-none items-center gap-3 rounded-xl px-4 py-3 hover:bg-elevated focus-visible:outline-accent sm:px-5 [&::-webkit-details-marker]:hidden">
@@ -152,6 +168,8 @@ export function OpenFinanceAccounts({ accounts }: { accounts: CashAccount[] }) {
         </span>
         <ChevronDown aria-hidden size={17} className="shrink-0 text-text-muted group-open:rotate-180" />
       </summary>
+      {connections && <OpenFinanceConnections connections={connections} disabled={accountBusy}
+        onEditing={setEditingConnection} onChange={setConnections} />}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-4 py-3 sm:px-5">
         <p className="text-sm text-text-muted">Consulte quando quiser. A comparação não altera o saldo do Cash.</p>
         {canCheck.length > 1 && (
@@ -182,7 +200,7 @@ export function OpenFinanceAccounts({ accounts }: { accounts: CashAccount[] }) {
                   <button className="inline-flex items-center gap-1 rounded py-2 text-xs text-text-muted hover:text-tone-red focus-visible:outline-accent disabled:opacity-50" disabled={locked} onClick={() => setEdit({ kind: 'unlink', id })}>
                     <Unlink size={13} aria-hidden /> Desvincular
                   </button>
-                </> : <Button variant="outline" disabled={locked} onClick={() => void chooseAccount(id)}>
+                </> : <Button variant="outline" disabled={locked || connections?.length === 0} onClick={() => void chooseAccount(id)}>
                   <Link2 size={15} aria-hidden /> {waiting ? 'Buscando contas…' : 'Vincular conta'}
                 </Button>}
               </div>}
@@ -203,7 +221,10 @@ export function OpenFinanceAccounts({ accounts }: { accounts: CashAccount[] }) {
                     ))}
                   </select>
                 </label>
-                {!form.options.some(option => !option.linked) && <p role="status">Nenhuma conta disponível. Confira as conexões habilitadas na API do Pluggy Passport.</p>}
+                {form.unavailable.length > 0 && <p role="status" className="break-words text-tone-amber">
+                  Não foi possível consultar {form.unavailable.join(', ')}. Confira a conexão no Passport e tente novamente.
+                </p>}
+                {!form.options.some(option => !option.linked) && <p role="status">Nenhuma conta disponível. Confira o tipo da conta no Cash e as conexões habilitadas no Pluggy Passport.</p>}
                 <p className="text-xs text-text-muted">Os movimentos que você importar ficarão visíveis para quem tem permissão para conciliar esta conta neste espaço.</p>
               </> : <p>Desvincular esta conta do Open Finance? O histórico do Cash e a autorização no Pluggy Passport serão mantidos.</p>}
               <div className="flex flex-wrap gap-2">

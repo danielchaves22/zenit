@@ -19,7 +19,9 @@ Em **Contas**, escolha **Conciliar** na conta corrente ou poupança e selecione 
 
 ## Open Finance para uso pessoal
 
-Quando o acesso pessoal ao Pluggy Passport estiver configurado no seu espaço, abra **Contas** e expanda **Open Finance**. Selecione **Vincular** na conta corrente ou poupança, confira a instituição e o final do número e confirme o vínculo. Cada conta do banco pode ficar vinculada a uma única conta do Cash.
+Quando o acesso pessoal ao Pluggy Passport estiver configurado no seu espaço, abra **Contas** e expanda **Open Finance**. Em **Conexões do Passport**, confira os bancos cadastrados. Para adicionar outro, libere a conexão em **Acesso via API** no [Passport](https://passport.pluggy.ai/acesso-api), copie o `itemId` dela e use **Adicionar conexão** no Cash. Cadastre cada conexão uma única vez, mesmo que ela ofereça várias contas. Nunca cole o Client Secret no Cash.
+
+Selecione **Vincular conta** na conta corrente ou poupança, confira a instituição e o final do número e confirme o vínculo. O Cash lista contas em reais do mesmo tipo. Cada conta bancária só pode ficar vinculada a uma conta do Cash e vice-versa. Uma conta já vinculada fica indisponível para nova seleção. Para trocar, desfaça o vínculo anterior. Para remover uma conexão do Cash, desvincule antes todas as suas contas.
 
 **Consultar saldo** mostra o disponível informado pelo banco, o saldo do Cash no momento da consulta e a diferença (banco menos Cash). O Passport pode fornecer o último valor salvo. Confira a origem, o horário de atualização e eventuais bloqueios antes de investigar uma diferença. Se houver várias contas vinculadas, **Consultar todos os saldos** faz a conferência para cada uma. A consulta não ajusta os saldos.
 

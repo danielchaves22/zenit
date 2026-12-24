@@ -14,8 +14,8 @@ const identity = (link: CashOpenFinanceLink, row: PluggyMovement) =>
   hash(JSON.stringify(['pluggy', link.remoteAccountId, row.id]));
 
 async function fetchMovements(context: BankContext, month: string) {
-  const client = personalClient(context);
   const { link } = await requireLink(context);
+  const client = personalClient(context, link.itemId);
   const rows = await client.getTransactions(link.remoteAccountId, month, link.itemId);
   if (rows.length > 5000) throw new OpenFinanceError('O extrato mensal excede o limite de 5.000 movimentos.');
   const native = new Set<string>();

@@ -65,6 +65,18 @@ describe('Pluggy Passport (simulado)', () => {
     }
   });
 
+  it.each([
+    ['Caixa Econômica Federal', null],
+    ['Meu Pluggy', '104/0001/12345-6']
+  ])('reconhece a Caixa pelo conector ou pelo código de transferência (%s)', async (name, transferNumber) => {
+    answer(access);
+    answer({ ...item, connector: { name } });
+    answer({ page: 1, totalPages: 1, results: [{ ...account, bankData: { transferNumber } }] });
+    await expect(client.listAccounts()).resolves.toEqual([
+      expect.objectContaining({ bankCode: '104', bankName: 'Caixa Econômica Federal' })
+    ]);
+  });
+
   it('confere a identidade da conta retornada antes de consultar saldo ou movimentações', async () => {
     answer(access);
     answer({ ...account, itemId: 'outro' });

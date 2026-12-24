@@ -69,10 +69,11 @@ function institution(account: Account, connector: string) {
   // Only the three-part transfer number includes COMPE. A branch alone is not a bank code.
   const compe = account.bankData?.transferNumber?.match(/^(\d{3})\/[^/]+\/[^/]+$/)?.[1];
   const known = /\b(nubank|nu pagamentos)\b/i.test(connector) ? '260'
-    : /\bbradesco\b/i.test(connector) ? '237' : null;
+    : /\bbradesco\b/i.test(connector) ? '237' : /\bcaixa(?: econ[oô]mica)?\b/i.test(connector) ? '104' : null;
   if (known && compe && known !== compe) throw invalidResponse();
   const bankCode = compe ?? known;
-  const bankName = bankCode === '260' ? 'Nubank' : bankCode === '237' ? 'Bradesco' : connector;
+  const bankName = bankCode === '260' ? 'Nubank' : bankCode === '237' ? 'Bradesco' :
+    bankCode === '104' ? 'Caixa Econômica Federal' : connector;
   return { bankCode, bankName };
 }
 

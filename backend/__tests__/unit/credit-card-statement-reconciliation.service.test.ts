@@ -215,6 +215,17 @@ describe('Credit card statement reconciliation service', () => {
     }).success;
     expect(valid(selection)).toBe(true);
     expect(valid({ ...selection, applyStatementAmount: true, fixedTransactionId: 12 })).toBe(true);
+    const keep = { ...selection, fixedTransactionId: 12, keepCashAmount: '68.75' };
+    expect(valid(keep)).toBe(true);
+    expect(valid({ ...keep, keepCashAmount: '0.01' })).toBe(true);
+    expect(valid({ ...keep, applyStatementAmount: true })).toBe(false);
+    expect(valid({ ...keep, action: 'IMPORT', description: 'Teste', categoryId: 5 })).toBe(false);
+    expect(valid({ ...keep, fixedTransactionId: undefined })).toBe(false);
+    expect(valid({ ...keep, fixedTemplateId: undefined })).toBe(false);
+    expect(valid({ ...keep, occurrenceKey: '9:2026-12' })).toBe(false);
+    for (const invalid of ['-1', '0', '0.00', '1.001', '68,75', '1e2', '', 68.75, true, null]) {
+      expect(valid({ ...keep, keepCashAmount: invalid })).toBe(false);
+    }
     expect(valid({ ...selection, fixedTransactionId: 12 })).toBe(false);
     expect(valid({ itemId: 'row', action: 'LINK_FIXED', applyStatementAmount: true })).toBe(false);
     expect(valid({ ...selection, applyStatementAmount: 'true' })).toBe(false);

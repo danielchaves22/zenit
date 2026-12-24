@@ -88,6 +88,7 @@ type CommitSelection = {
   fixedTemplateId?: number;
   fixedTransactionId?: number;
   applyStatementAmount?: true;
+  keepCashAmount?: string;
   occurrenceKey?: string;
   description?: string;
   categoryId?: number;
@@ -1585,9 +1586,12 @@ async function invalidateStaleResolutions(
       const current = previewById.get(item.sourceItemId);
       if (item.resolutionData?.mode === 'MATERIALIZED_FIXED') {
         const link = item.transactions.find((entry: any) => entry.transactionId === item.resolutionData.transactionId);
+        // A link that preserves a legacy transaction also preserves its missing occurrence key.
+        const expectedKey = item.resolutionData.keptCashAmount && link?.transactionSnapshot?.occurrenceKey === null
+          ? null : item.resolutionData.occurrenceKey;
         return !link || !isOperationalTargetTransaction(link.transaction, context, session) ||
           !hasStableFinancialIdentity(link) || link.transaction.recurringTransactionId !== item.resolutionData.fixedTemplateId ||
-          link.transaction.occurrenceKey !== item.resolutionData.occurrenceKey;
+          link.transaction.occurrenceKey !== expectedKey;
       }
       const target = manualFixedTarget(item);
       if (target) {

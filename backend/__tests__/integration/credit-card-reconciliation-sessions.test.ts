@@ -290,6 +290,90 @@ describe('Credit-card reconciliation persisted sessions', () => {
       expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(7);
     });
 
+    it.each([false, true])('links a fixed charge without changing the reviewed Cash amount (legacy key missing: %s)', async legacy => {
+      const service = CreditCardReconciliationSessionService;
+      const closingDate = new Date('2026-08-10T12:00:00Z');
+      const template = await prisma.recurringTransaction.create({ data: {
+        description: 'Assinatura', amount: 68.75, type: 'EXPENSE', frequency: 'MONTHLY',
+        startDate: new Date('2026-01-01T12:00:00Z'), nextDueDate: closingDate,
+        fromAccountId: accountId, categoryId, companyId, createdBy: userId
+      } });
+      const occurrenceKey = `${template.id}:2026-08`;
+      const where = { companyId, recurringTransactionId: template.id };
+      try {
+        const { transaction } = await FixedTransactionService.materializeOccurrence({
+          companyId, userId, templateId: template.id, occurrenceDate: closingDate
+        });
+        if (legacy) {
+          await prisma.financialTransaction.update({ where: { id: transaction.id }, data: { occurrenceKey: null } });
+        }
+        const original = await prisma.financialTransaction.findUniqueOrThrow({ where: { id: transaction.id } });
+        expect(original.occurrenceKey).toBe(legacy ? null : occurrenceKey);
+        jest.mocked(cardApi.readCardBill).mockResolvedValue({
+          ...bill, bill: { ...bill.bill, totalAmount: '68.75' },
+          movements: [{ ...purchase, description: 'Assinatura mensal', amount: '68.76',
+            purchaseDate: null, installmentNumber: null, totalInstallments: null }]
+        });
+        const started = await service.start(context, input);
+        const { id, revision } = started.session;
+        const itemId = started.preview.items[0].id;
+        const selection = {
+          itemId, action: 'LINK_FIXED' as const, fixedTemplateId: template.id, occurrenceKey,
+          fixedTransactionId: original.id, keepCashAmount: '68.75'
+        };
+        const claims = () => prisma.creditCardReconciliationItemTransaction.count({ where: { transactionId: original.id } });
+        const expectUnchanged = async () => {
+          expect(await prisma.financialTransaction.findMany({ where: { companyId } })).toEqual([original]);
+          const detail = await CreditCardInvoiceService.getInvoiceById(original.creditCardInvoiceId!, companyId);
+          expect(detail!.totalAmount).toBe('68.75');
+          expect(detail!.transactions.map(row => row.id)).toEqual([original.id]);
+          expect((await prisma.financialAccount.findUniqueOrThrow({ where: { id: accountId } })).balance.toString()).toBe('-68.75');
+        };
+
+        // A stale or tampered amount must never become an instruction to change the transaction.
+        const stale = await service.commit(context, id, revision, [{ ...selection, keepCashAmount: '68.74' }]);
+        expect(stale.commitResult.results[0].status).toBe('FAILED');
+        expect(stale.preview.items[0].progress.resolution).toBe('PENDING');
+        expect(await claims()).toBe(0);
+        expect(await prisma.creditCardRecurringDescriptionAlias.count({ where: { fixedTemplateId: template.id } })).toBe(0);
+        await expectUnchanged();
+
+        const saved = await service.commit(context, id, stale.session.revision, [selection]);
+        expect(saved.commitResult.summary).toMatchObject({ linkedFixedCount: 1, createdCount: 0, failedCount: 0 });
+        expect(saved.commitResult.results[0]).toMatchObject({
+          status: 'LINKED_FIXED', createdTransactionIds: [],
+          linkedFixed: { transactionId: original.id, amountChanged: false, keptCashAmount: '68.75' }
+        });
+        const reopened = await service.get(context, 2026, 8);
+        expect(reopened.preview!.items[0]).toMatchObject({
+          amount: '68.76', progress: {
+            resolution: 'LINKED_FIXED', transactionIds: [original.id],
+            resolutionData: { mode: 'MATERIALIZED_FIXED', fixedTemplateId: template.id, occurrenceKey,
+              keptCashAmount: '68.75', amountChanged: false }
+          }
+        });
+        expect(reopened.preview!.valueComparison).toMatchObject({
+          file: { reportedTotalAmount: '68.75', comparableAmount: '68.76' },
+          zenit: { totalAmount: '68.75' }, differenceAmount: '-0.01'
+        });
+        expect(await claims()).toBe(1);
+        await expectUnchanged();
+
+        const unlinked = await service.decide(context, id, itemId,
+          { expectedRevision: reopened.session!.revision, decision: 'UNLINK_FIXED' });
+        expect(unlinked.preview.items[0].progress.resolution).toBe('PENDING');
+        expect(await claims()).toBe(0);
+        await expectUnchanged();
+        const relinked = await service.commit(context, id, unlinked.session.revision, [selection]);
+        expect(relinked.preview.items[0].progress.resolution).toBe('LINKED_FIXED');
+        expect(await claims()).toBe(1);
+        await expectUnchanged();
+      } finally {
+        await prisma.financialTransaction.deleteMany({ where });
+        await prisma.recurringTransaction.delete({ where: { id: template.id } });
+      }
+    });
+
     it('keeps distinct charges of equal value and waits for a credit to be reviewed', async () => {
       const service = CreditCardReconciliationSessionService;
       const other = { ...purchase, id: 'purchase-2' };

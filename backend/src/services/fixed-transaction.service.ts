@@ -1114,7 +1114,7 @@ export default class FixedTransactionService {
     );
   }
 
-  /** Write the selected monthly occurrence inside the reconciliation's existing transaction. */
+  /** Validate the chosen monthly occurrence and only write it when applying the statement amount. */
   static async reconcileCardOccurrenceTx(tx: Prisma.TransactionClient, params: {
     templateId: number;
     occurrenceKey: string;
@@ -1123,10 +1123,14 @@ export default class FixedTransactionService {
     userId: number;
     amount: string;
     expectedTransactionId?: number;
+    keepCashAmount?: string;
   }): Promise<{ transactionId: number; created: boolean; amountChanged: boolean }> {
     const { templateId, companyId, invoiceReference, occurrenceKey, expectedTransactionId } = params;
     const { accountId, referenceYear, referenceMonth } = invoiceReference;
     const amount = new Prisma.Decimal(params.amount);
+    if (params.keepCashAmount !== undefined && !expectedTransactionId) {
+      throw new Error('Para manter o valor, escolha uma ocorrência já lançada.');
+    }
     if (!amount.isFinite() || !amount.gt(0) || amount.decimalPlaces() > 2) {
       throw new Error('Valor do extrato inválido para a ocorrência da fixa.');
     }
@@ -1203,6 +1207,13 @@ export default class FixedTransactionService {
         (existing.installmentNumber ?? 1) !== 1 || (existing.totalInstallments ?? 1) !== 1
       ) {
         throw new Error('O lançamento não é uma ocorrência disponível desta fixa na fatura.');
+      }
+      if (params.keepCashAmount !== undefined) {
+        // This is an assertion about the amount the user saw, never an amount to write.
+        if (!existing.amount.equals(params.keepCashAmount)) {
+          throw new Error('O valor da fixa mudou no Cash. Atualize a conciliação e confira o lançamento.');
+        }
+        return { transactionId: existing.id, created: false, amountChanged: false };
       }
       const amountChanged = !existing.amount.equals(amount);
       if (amountChanged) {

@@ -2233,6 +2233,7 @@ describe('CreditCardReconciliationPage comparison views', () => {
       await user.selectOptions(detailed().getByRole('combobox', counterpart), key)
       expect(detailed().queryByRole('button', { name: 'Confirmar correspondencia existente' })).not.toBeInTheDocument()
       expect(detailed().getAllByRole('button', button)).toHaveLength(1)
+      expect(detailed().queryByRole('button', { name: /Vincular mantendo/ })).not.toBeInTheDocument()
       await user.click(detailed().getByRole('button', button))
     } else {
       await user.click(screen.getByRole('button', { name: 'Visualização lado a lado' }))
@@ -2311,6 +2312,73 @@ describe('CreditCardReconciliationPage comparison views', () => {
     expect(api.post).toHaveBeenLastCalledWith('/financial/credit-cards/1/reconciliation/sessions/301/commit', {
       expectedRevision: 1, selectedItems: [{ itemId: 'bank-pending', action: 'LINK_FIXED', applyStatementAmount: true,
         fixedTemplateId: 93, occurrenceKey: '93:2026-09', fixedTransactionId: 971 }]
+    })
+  })
+
+  describe('valor mantido na fixa lançada', () => {
+    const keep = { name: /Vincular mantendo R\$\s*68,75/ }
+    const adjust = { name: /Ajustar de R\$\s*68,75 para R\$\s*68,76 e vincular/ }
+    const message = 'Vínculo salvo com o valor do Cash.'
+    function prepare(amount = '68.75', returnedAmount = amount) {
+      const fixed = {
+        ...targetInvoiceDetail.transactions[0], id: 971, amount, type: 'EXPENSE',
+        description: 'Mensalidade lançada', recurringTransactionId: 93, occurrenceKey: '93:2026-09'
+      }
+      const previousGet = vi.mocked(api.get).getMockImplementation()!
+      vi.mocked(api.get).mockImplementation((url: string) => url === '/financial/credit-card-invoices/101'
+        ? Promise.resolve({ data: { ...targetInvoiceDetail, transactions: [fixed] } }) : previousGet(url))
+      const match = { ...fixedMatch, id: fixed.id, matchKey: 'transaction:971', matchSource: 'TRANSACTION',
+        fixedTemplateId: 93, description: fixed.description, amount, occurrenceKey: fixed.occurrenceKey }
+      const sourcePreview = { ...preview, items: preview.items.map(item => item.id === 'bank-pending'
+        ? { ...item, amount: '68.76', status: 'SIMILAR', reason: 'AMOUNT_DIVERGENCE', matchedTransactions: [match] }
+        : item) }
+      const linked = buildWorkspace({ sourcePreview, revision: 2, resolutions: { 'bank-pending': 'LINKED_FIXED' },
+        transactionIds: { 'bank-pending': [fixed.id] },
+        resolutionData: { 'bank-pending': { mode: 'MATERIALIZED_FIXED', transactionId: fixed.id,
+          fixedTemplateId: 93, occurrenceKey: fixed.occurrenceKey, matchKey: match.matchKey, keptCashAmount: returnedAmount } } })
+      vi.mocked(api.post).mockResolvedValueOnce({ data: buildWorkspace({ sourcePreview }) })
+        .mockResolvedValue({ data: { ...linked, commitResult: {
+          statement: preview.statement, summary: { selectedCount: 1, createdCount: 0, linkedFixedCount: 1,
+            skippedDuplicateCount: 0, skippedNotImportableCount: 0, failedCount: 0 },
+          results: [{ itemId: 'bank-pending', status: 'LINKED_FIXED', message, createdTransactionIds: [] }]
+        } } })
+    }
+
+    it.each(['detalhada', 'lado a lado'])('preserva o centavo do Cash e permite remover o vínculo na vista %s', async view => {
+      prepare()
+      const user = await renderAnalyzedPage()
+      if (view === 'lado a lado') {
+        await user.click(screen.getByRole('button', { name: 'Visualização lado a lado' }))
+        await user.click(getFileSelectionButton(screen.getByRole('region', { name: 'Itens do arquivo da fatura' }), 'bank-pending', /Pendente no arquivo/))
+      }
+      expect(await screen.findByRole('button', adjust)).toBeEnabled()
+      expect(screen.getByText(/preserva a diferença de R\$\s*0,01/)).toBeVisible()
+      await user.click(screen.getByRole('button', keep))
+      expect(api.post).toHaveBeenLastCalledWith('/financial/credit-cards/1/reconciliation/sessions/301/commit', {
+        expectedRevision: 1, selectedItems: [{ itemId: 'bank-pending', action: 'LINK_FIXED', keepCashAmount: '68.75',
+          fixedTemplateId: 93, occurrenceKey: '93:2026-09', fixedTransactionId: 971 }]
+      })
+      expect(await screen.findByText(/Valor de R\$\s*68,75 mantido no Cash\. Diferença aceita de R\$\s*0,01/)).toBeVisible()
+      expect(addToastMock).toHaveBeenCalledWith(message, 'success')
+      expect(screen.queryByRole('button', adjust)).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', keep)).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Remover vínculo' })).toBeEnabled()
+    })
+
+    it('não oferece manter quando os valores coincidem', async () => {
+      prepare('68.76')
+      await renderAnalyzedPage()
+      expect(await screen.findByRole('button', { name: /Vincular lançamento de R\$\s*68,76/ })).toBeEnabled()
+      expect(screen.queryByRole('button', { name: /Vincular mantendo/ })).not.toBeInTheDocument()
+    })
+
+    it('alerta se a resposta não confirma o valor escolhido', async () => {
+      prepare('68.75', '68.76')
+      const user = await renderAnalyzedPage()
+      await user.click(await screen.findByRole('button', keep))
+      await waitFor(() => expect(addToastMock).toHaveBeenCalledWith(
+        expect.stringContaining('Não foi possível confirmar se o valor do Cash foi mantido'), 'error'))
+      expect(addToastMock).not.toHaveBeenCalledWith(message, 'success')
     })
   })
 

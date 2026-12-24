@@ -416,6 +416,7 @@ interface ReconciliationCommitSelection {
   occurrenceKey?: string;
   fixedTransactionId?: number;
   applyStatementAmount?: true;
+  keepCashAmount?: string;
 }
 
 const RECONCILIATION_SOURCE_CONFIG: Record<
@@ -611,10 +612,15 @@ function isSuccessfulCommitResult(
 function shouldShowMatchReason(item: ReconciliationPreviewItem) {
   const resolution = getItemResolution(item);
   return resolution !== 'CONFIRMED_EXISTING' &&
-    (resolution !== 'LINKED_FIXED' || item.reason === 'AMOUNT_DIVERGENCE');
+    (resolution !== 'LINKED_FIXED' || item.reason === 'AMOUNT_DIVERGENCE' ||
+      typeof item.progress?.resolutionData?.keptCashAmount === 'string');
 }
 
 function getReasonLabel(item: ReconciliationPreviewItem) {
+  const kept = item.progress?.resolutionData?.keptCashAmount;
+  if (getItemResolution(item) === 'LINKED_FIXED' && typeof kept === 'string') {
+    return `Valor de ${formatCurrency(kept)} mantido no Cash. Diferença aceita de ${formatCurrency(Math.abs(Number(item.amount) - Number(kept)))}.`;
+  }
   if (
     item.operationalMatchState === 'SUPPRESSED' ||
     item.progress?.resolutionData?.mode === 'AUTO_MATCH_SUPPRESSED'
@@ -3844,7 +3850,13 @@ function CreditCardReconciliationPageInner() {
           const successful = isSuccessfulCommitResult(itemResult, workspace.preview);
           const progress = workspace.preview?.items.find(item => item.id === itemResult.itemId)?.progress;
           const data = progress?.resolutionData;
-          if (successful && selectedItems[0]?.applyStatementAmount &&
+          const selection = selectedItems[0];
+          if (successful && selection?.keepCashAmount &&
+              (progress?.resolution !== 'LINKED_FIXED' || data?.mode !== 'MATERIALIZED_FIXED' ||
+               data.transactionId !== selection.fixedTransactionId ||
+               Number(data.keptCashAmount) !== Number(selection.keepCashAmount))) {
+            addToast('Não foi possível confirmar se o valor do Cash foi mantido. Atualize a página e confira o lançamento.', 'error');
+          } else if (successful && selection?.applyStatementAmount &&
               (data?.mode !== 'MATERIALIZED_FIXED' || typeof data.transactionId !== 'number')) {
             addToast('O vínculo foi salvo, mas a aplicação do valor do extrato ainda está pendente. Recarregue a página e confira a ocorrência.', 'error');
           } else {
@@ -4147,20 +4159,33 @@ function CreditCardReconciliationPageInner() {
     const label = row.id == null ? `Vincular e lançar ${actualAmount}`
       : currentAmount === actualAmount ? `Vincular lançamento de ${actualAmount}`
       : `Ajustar de ${currentAmount} para ${actualAmount} e vincular`;
+    // Send the amount reviewed by the user so a concurrent edit cannot silently change this decision.
+    const keepCashAmount = row.id != null && currentAmount !== actualAmount &&
+      /^\d{1,13}(?:\.\d{1,2})?$/.test(String(row.amount)) && Number(row.amount) > 0
+      ? String(row.amount) : null;
     const saving = committingItemIds.includes(item.id);
+    const disabled = !sessionTargetReady || commitLoading || hasPendingSingleCommit || hasDecisionInFlight ||
+      sessionActionLoading !== null || targetInvoiceDetailLoading || Boolean(targetInvoiceDetailError);
     return (
-      <div className="min-w-0 max-w-xs">
+      <div className="flex min-w-0 max-w-xs flex-col gap-1.5">
         <Button variant="outline" onClick={() => void commitItems([item.id], 'LINK_FIXED', [
           { itemId: item.id, action: 'LINK_FIXED', applyStatementAmount: true, ...target }
         ])}
-          disabled={!sessionTargetReady || commitLoading || hasPendingSingleCommit || hasDecisionInFlight ||
-            sessionActionLoading !== null || targetInvoiceDetailLoading || Boolean(targetInvoiceDetailError)}
-          className={`flex items-center gap-2 text-sm ${reconciliationViewMode === 'DETAILED' ? 'lg:ml-auto' : ''}`}>
+          disabled={disabled}>
           {saving && <RefreshCw size={14} className="animate-spin" />}
           {saving ? 'Salvando vínculo...' : label}
         </Button>
-        <p className="mt-1 text-xs text-text-muted">
-          O valor do extrato se aplica à ocorrência de “{row.description}” nesta fatura.
+        {keepCashAmount && (
+          <Button variant="outline" disabled={disabled} onClick={() => void commitItems([item.id], 'LINK_FIXED', [
+            { itemId: item.id, action: 'LINK_FIXED', keepCashAmount, ...target }
+          ])}>
+            Vincular mantendo {currentAmount}
+          </Button>
+        )}
+        <p className="break-words text-xs text-text-muted">
+          {keepCashAmount
+            ? `Manter o valor do Cash preserva a diferença de ${formatCurrency(Math.abs(Number(item.amount) - Number(keepCashAmount)))} nesta ocorrência de “${row.description}”.`
+            : `O valor do extrato se aplica à ocorrência de “${row.description}” nesta fatura.`}
         </p>
       </div>
     );
@@ -5289,7 +5314,7 @@ function CreditCardReconciliationPageInner() {
                                 )}
                                 <div className="mt-2 text-sm text-text-muted">
                                   {selectedSystemTransaction && usesFixedLink(item, selectedSystemTransaction)
-                                    ? 'Confirme o vínculo nas ações do item para usar o valor do extrato.'
+                                    ? 'Confirme o vínculo com a fixa nas ações do item.'
                                     : 'Selecione a contraparte correta e confirme para gravar este checkpoint no andamento da conciliacao.'}
                                 </div>
                               </div>

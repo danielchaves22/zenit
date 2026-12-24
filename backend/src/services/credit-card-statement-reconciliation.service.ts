@@ -313,6 +313,7 @@ export type ReconciliationCommitResult = {
       matchKey: string;
       transactionId?: number;
       amountChanged?: boolean;
+      keptCashAmount?: string;
     };
   }>;
 };
@@ -3221,6 +3222,7 @@ export default class CreditCardStatementReconciliationService {
       fixedTemplateId?: number;
       fixedTransactionId?: number;
       applyStatementAmount?: true;
+      keepCashAmount?: string;
       occurrenceKey?: string;
       description?: string;
       categoryId?: number;
@@ -3359,7 +3361,9 @@ export default class CreditCardStatementReconciliationService {
           ? selectedProjections.find(candidate =>
               candidate.fixedTemplateId === selectedInput.fixedTemplateId && candidate.occurrenceKey === selectedInput.occurrenceKey)
           : classification.matchedTransactions.length === 1 ? projectedFixedMatches[0] : undefined;
-        if (selectedInput.applyStatementAmount) {
+        const keepAmount = selectedInput.keepCashAmount !== undefined;
+        const confirmOccurrence = selectedInput.applyStatementAmount || keepAmount;
+        if (confirmOccurrence) {
           const { fixedTemplateId, occurrenceKey, fixedTransactionId } = selectedInput;
           const expectedKey = fixedTemplateId && buildOccurrenceKeyValue(fixedTemplateId, importedStatementInvoiceReference.closingDate);
           const matching = candidates.filter(candidate =>
@@ -3369,8 +3373,17 @@ export default class CreditCardStatementReconciliationService {
           );
           const candidate = matching.length === 1 ? matching[0] : undefined;
           target = expectedKey && expectedKey === occurrenceKey && candidate &&
+            (!item.openFinance || !candidate.openFinanceCardMovementKey || candidate.openFinanceCardMovementKey === item.id) &&
             (fixedTransactionId === undefined || candidate.id === fixedTransactionId)
             ? { ...candidate, occurrenceKey: expectedKey } : undefined;
+        }
+        if (keepAmount && (selectedInput.applyStatementAmount || !selectedInput.fixedTransactionId ||
+            target?.matchSource !== 'TRANSACTION' || !target.amount.equals(selectedInput.keepCashAmount!))) {
+          results.push({
+            itemId, status: 'FAILED', createdTransactionIds: [],
+            message: 'O lançamento ou o valor da fixa mudou no Cash. Atualize a conciliação e confira o lançamento.'
+          });
+          continue;
         }
         const ownsPriorClaim = selectedInput.applyStatementAmount && target?.occurrenceKey &&
           claimedOccurrences.get(target.occurrenceKey) === itemId;
@@ -3391,7 +3404,7 @@ export default class CreditCardStatementReconciliationService {
         claimedOccurrences.set(target.occurrenceKey, itemId);
 
         let createdTransactionIds: number[] = [];
-        if (selectedInput.applyStatementAmount) {
+        if (confirmOccurrence) {
           if (!params.existingTx) throw new Error('A confirmação financeira requer uma sessão de conciliação.');
           if (target.id !== null && await params.existingTx.creditCardReconciliationItemTransaction.findFirst({
             where: { transactionId: target.id }, select: { id: true }
@@ -3405,18 +3418,20 @@ export default class CreditCardStatementReconciliationService {
             companyId: params.companyId,
             userId: params.userId,
             amount: item.amount,
-            expectedTransactionId: selectedInput.fixedTransactionId
+            expectedTransactionId: selectedInput.fixedTransactionId,
+            keepCashAmount: selectedInput.keepCashAmount
           });
           linkedFixed.transactionId = occurrence.transactionId;
           linkedFixed.matchKey = `transaction:${occurrence.transactionId}`;
           linkedFixed.amountChanged = occurrence.amountChanged;
+          if (keepAmount) linkedFixed.keptCashAmount = target.amount.toFixed(2);
           if (occurrence.created) createdTransactionIds = [occurrence.transactionId];
           // The confirmed row is itself evidence for subsequent imports in this batch.
           const previousMatchKey = target.matchKey;
           candidates = candidates.filter(candidate => candidate.matchKey !== previousMatchKey);
           candidates.push({
             ...target, id: occurrence.transactionId, matchKey: linkedFixed.matchKey, matchSource: 'TRANSACTION',
-            amount: parseDecimal(item.amount), requiresFixedAlias: false
+            amount: keepAmount ? target.amount : parseDecimal(item.amount), requiresFixedAlias: false
           });
         }
 
@@ -3446,7 +3461,9 @@ export default class CreditCardStatementReconciliationService {
         results.push({
           itemId,
           status: 'LINKED_FIXED',
-          message: selectedInput.applyStatementAmount ? 'Ocorrência da fixa confirmada pelo valor do extrato.' : 'Descricao vinculada a fixa recorrente com sucesso',
+          message: keepAmount ? 'Fixa vinculada mantendo o valor do Cash.'
+            : selectedInput.applyStatementAmount ? 'Ocorrência da fixa confirmada pelo valor do extrato.'
+            : 'Descricao vinculada a fixa recorrente com sucesso',
           linkedFixed,
           createdTransactionIds
         });

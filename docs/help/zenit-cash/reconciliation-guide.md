@@ -43,6 +43,8 @@ Revise cada correspondência, confirme compras existentes e escolha o que import
 
 Ao sugerir uma descrição para uma nova despesa de cartão, o Cash também sugere a categoria mais usada com essa descrição nas contas e cartões que você pode consultar no espaço. Se houver empate, prevalece a categoria do lançamento mais recente. Você pode alterar os dois campos antes de importar. Essa regra vale para faturas do Open Finance e de arquivos.
 
+Quando uma despesa fixa já lançada tiver valor diferente do cobrado pelo banco, escolha **Vincular mantendo** para preservar o valor do Cash. A diferença continua visível na conferência. Use **Ajustar e vincular** para aplicar o valor da fatura àquela ocorrência. As duas opções mantêm o valor cadastrado para os próximos meses.
+
 Se a fatura mudar antes da confirmação, consulte de novo. Para uma referência já em conciliação, confirme a substituição da sessão somente se quiser trocar sua origem. Os lançamentos já criados no Cash são preservados.
 
 ## Nova conciliação durante a transição

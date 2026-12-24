@@ -34,6 +34,8 @@ const selectedItemSchema = z.object({
   fixedTemplateId: z.number().int().positive().optional(),
   fixedTransactionId: z.number().int().positive().optional(),
   applyStatementAmount: z.literal(true).optional(),
+  keepCashAmount: z.string().regex(/^(?:0|[1-9]\d{0,12})(?:\.\d{1,2})?$/)
+    .refine(value => /[1-9]/.test(value), 'O valor do Cash deve ser positivo.').optional(),
   occurrenceKey: z.string().max(64).regex(/^[1-9]\d*:\d{4}-(0[1-9]|1[0-2])$/).optional(),
   description: z.string()
     .trim()
@@ -52,8 +54,11 @@ const selectedItemSchema = z.object({
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['occurrenceKey'], message: 'Informe a ocorrência da fixa selecionada.' });
     }
   }
-  if (item.fixedTransactionId !== undefined && !item.applyStatementAmount) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['applyStatementAmount'], message: 'Confirme a aplicação do valor do extrato.' });
+  if (item.keepCashAmount !== undefined && (!item.fixedTransactionId || item.applyStatementAmount)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['keepCashAmount'], message: 'Para manter o valor, selecione uma fixa já lançada sem aplicar o valor da fatura.' });
+  }
+  if (item.fixedTransactionId !== undefined && !item.applyStatementAmount && item.keepCashAmount === undefined) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['applyStatementAmount'], message: 'Escolha entre manter o valor do Cash e aplicar o valor da fatura.' });
   }
   if (action === 'LINK_FIXED') {
     return;

@@ -2319,23 +2319,39 @@ describe('CreditCardReconciliationPage comparison views', () => {
     const keep = { name: /Vincular mantendo R\$\s*68,75/ }
     const adjust = { name: /Ajustar de R\$\s*68,75 para R\$\s*68,76 e vincular/ }
     const message = 'Vínculo salvo com o valor do Cash.'
-    function prepare(amount = '68.75', returnedAmount = amount) {
+    function prepare(options: { amount?: string; returnedAmount?: string; completed?: boolean } = {}) {
+      const { amount = '68.75', returnedAmount = amount, completed = false } = options
       const fixed = {
         ...targetInvoiceDetail.transactions[0], id: 971, amount, type: 'EXPENSE',
         description: 'Mensalidade lançada', recurringTransactionId: 93, occurrenceKey: '93:2026-09'
       }
       const previousGet = vi.mocked(api.get).getMockImplementation()!
-      vi.mocked(api.get).mockImplementation((url: string) => url === '/financial/credit-card-invoices/101'
-        ? Promise.resolve({ data: { ...targetInvoiceDetail, transactions: [fixed] } }) : previousGet(url))
       const match = { ...fixedMatch, id: fixed.id, matchKey: 'transaction:971', matchSource: 'TRANSACTION',
         fixedTemplateId: 93, description: fixed.description, amount, occurrenceKey: fixed.occurrenceKey }
-      const sourcePreview = { ...preview, items: preview.items.map(item => item.id === 'bank-pending'
-        ? { ...item, amount: '68.76', status: 'SIMILAR', reason: 'AMOUNT_DIVERGENCE', matchedTransactions: [match] }
-        : item) }
-      const linked = buildWorkspace({ sourcePreview, revision: 2, resolutions: { 'bank-pending': 'LINKED_FIXED' },
+      const items = preview.items
+        .filter(item => !completed || item.id === 'bank-pending')
+        .map(item => item.id === 'bank-pending'
+          ? { ...item, amount: '68.76', signedAmount: '-68.76', status: 'SIMILAR',
+              reason: 'AMOUNT_DIVERGENCE', matchedTransactions: [match] }
+          : item)
+      const sourcePreview = {
+        ...preview,
+        items,
+        summary: { ...preview.summary, totalItems: items.length, similarCount: items.length, pendingCount: 0 }
+      }
+      const linked = buildWorkspace({ sourcePreview, status: completed ? 'COMPLETED' : 'OPEN',
+        revision: 2, resolutions: { 'bank-pending': 'LINKED_FIXED' },
         transactionIds: { 'bank-pending': [fixed.id] },
         resolutionData: { 'bank-pending': { mode: 'MATERIALIZED_FIXED', transactionId: fixed.id,
           fixedTemplateId: 93, occurrenceKey: fixed.occurrenceKey, matchKey: match.matchKey, keptCashAmount: returnedAmount } } })
+      vi.mocked(api.get).mockImplementation((url: string) => {
+        if (url === '/financial/credit-card-invoices/101') {
+          return Promise.resolve({ data: { ...targetInvoiceDetail, transactions: [fixed] } })
+        }
+        if (completed && url.endsWith('/sessions/2026/9')) return Promise.resolve({ data: linked })
+        return previousGet(url)
+      })
+      if (completed) return
       vi.mocked(api.post).mockResolvedValueOnce({ data: buildWorkspace({ sourcePreview }) })
         .mockResolvedValue({ data: { ...linked, commitResult: {
           statement: preview.statement, summary: { selectedCount: 1, createdCount: 0, linkedFixedCount: 1,
@@ -2352,6 +2368,8 @@ describe('CreditCardReconciliationPage comparison views', () => {
         await user.click(getFileSelectionButton(screen.getByRole('region', { name: 'Itens do arquivo da fatura' }), 'bank-pending', /Pendente no arquivo/))
       }
       expect(await screen.findByRole('button', adjust)).toBeEnabled()
+      expect(screen.getByRole('button', { name: 'Similares (6)' })).toBeVisible()
+      expect(screen.getByRole('button', { name: 'OK (0)' })).toBeVisible()
       expect(screen.getByText(/preserva a diferença de R\$\s*0,01/)).toBeVisible()
       await user.click(screen.getByRole('button', keep))
       expect(api.post).toHaveBeenLastCalledWith('/financial/credit-cards/1/reconciliation/sessions/301/commit', {
@@ -2359,21 +2377,41 @@ describe('CreditCardReconciliationPage comparison views', () => {
           fixedTemplateId: 93, occurrenceKey: '93:2026-09', fixedTransactionId: 971 }]
       })
       expect(await screen.findByText(/Valor de R\$\s*68,75 mantido no Cash\. Diferença aceita de R\$\s*0,01/)).toBeVisible()
+      expect(screen.getByText('OK')).toBeVisible()
+      expect(screen.getByRole('button', { name: 'OK (1)' })).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Similares (5)' })).toBeVisible()
       expect(addToastMock).toHaveBeenCalledWith(message, 'success')
       expect(screen.queryByRole('button', adjust)).not.toBeInTheDocument()
       expect(screen.queryByRole('button', keep)).not.toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Remover vínculo' })).toBeEnabled()
     })
 
+    it('exibe a diferença aceita em OK também na conciliação concluída e no CSV', async () => {
+      prepare({ completed: true })
+      const user = userEvent.setup()
+      render(<CreditCardReconciliationPage />)
+      await screen.findByText('Fixa conciliada')
+      await user.click(screen.getByRole('button', { name: 'Similares (0)' }))
+      expect(screen.queryByText('Fixa conciliada')).not.toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: 'OK (1)' }))
+      expect(screen.getByText('Fixa conciliada')).toBeVisible()
+      expect(screen.getByText(/Diferença aceita de R\$\s*0,01/)).toBeVisible()
+      await user.click(screen.getByRole('button', { name: 'Exportar CSV' }))
+      const csv = vi.mocked(downloadCsvFile).mock.lastCall?.[1]
+      expect(csv).toContain('Ja_conciliados;1')
+      expect(csv).toContain('Similares;0')
+      expect(csv).toMatch(/;6;OK;Valor de R\$\s*68,75 mantido no Cash\. Diferença aceita de R\$\s*0,01\./)
+    })
+
     it('não oferece manter quando os valores coincidem', async () => {
-      prepare('68.76')
+      prepare({ amount: '68.76' })
       await renderAnalyzedPage()
       expect(await screen.findByRole('button', { name: /Vincular lançamento de R\$\s*68,76/ })).toBeEnabled()
       expect(screen.queryByRole('button', { name: /Vincular mantendo/ })).not.toBeInTheDocument()
     })
 
     it('alerta se a resposta não confirma o valor escolhido', async () => {
-      prepare('68.75', '68.76')
+      prepare({ returnedAmount: '68.76' })
       const user = await renderAnalyzedPage()
       await user.click(await screen.findByRole('button', keep))
       await waitFor(() => expect(addToastMock).toHaveBeenCalledWith(
@@ -2674,6 +2712,7 @@ describe('CreditCardReconciliationPage comparison views', () => {
     const linkedCard = (await screen.findByText('Netflix no arquivo')).closest(
       'section'
     ) as HTMLElement
+    expect(within(linkedCard).getByText('Similar')).toBeVisible()
     expect(
       within(linkedCard).getByRole('button', { name: 'Remover vínculo' })
     ).toBeEnabled()

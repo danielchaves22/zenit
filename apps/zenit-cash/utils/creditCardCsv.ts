@@ -5,6 +5,12 @@ import {
   getInvoiceSettlementLabel
 } from '@/utils/creditCards';
 import { formatCalendarDate } from '@/utils/financialStatus';
+import {
+  getAcceptedDifferenceLabel,
+  getDisplayedItemStatus,
+  type ReconciliationItemProgress,
+  type ReconciliationItemStatus
+} from '@/utils/creditCardReconciliation';
 import { formatTransactionDescription } from '@/utils/transactions';
 import { buildCsvDocument, formatCsvAmount } from '@/utils/csv';
 
@@ -66,13 +72,6 @@ export interface CreditCardInvoiceCsvInput {
   invoice: CreditCardInvoiceCsvInvoice;
 }
 
-type ReconciliationItemStatus = 'OK' | 'SIMILAR' | 'PENDING' | 'NOT_IMPORTABLE';
-type ReconciliationItemResolution =
-  | 'PENDING'
-  | 'IMPORTED'
-  | 'LINKED_FIXED'
-  | 'CONFIRMED_EXISTING'
-  | 'IGNORED';
 type ReconciliationReason =
   | 'EXACT'
   | 'MAPPED_FIXED'
@@ -122,9 +121,7 @@ interface CreditCardReconciliationCsvItem {
   cardSuffix: string | null;
   canImport: boolean;
   nonImportableReason: string | null;
-  progress?: {
-    resolution: ReconciliationItemResolution;
-  } | null;
+  progress?: ReconciliationItemProgress | null;
   categorySuggestion: CreditCardReconciliationCsvCategorySuggestion;
   matchedTransactions: CreditCardReconciliationCsvMatchedTransaction[];
 }
@@ -269,10 +266,6 @@ function getReconciliationStatusLabel(status: ReconciliationItemStatus) {
   return 'Nao importavel';
 }
 
-function getReconciliationDisplayStatus(item: CreditCardReconciliationCsvItem) {
-  return item.progress?.resolution === 'CONFIRMED_EXISTING' ? 'OK' : item.status;
-}
-
 function isReconciliationItemCurrentlyImportable(
   item: CreditCardReconciliationCsvItem
 ) {
@@ -284,6 +277,9 @@ function isReconciliationItemCurrentlyImportable(
 }
 
 function getReconciliationReasonLabel(item: CreditCardReconciliationCsvItem) {
+  const acceptedDifference = getAcceptedDifferenceLabel(item);
+  if (acceptedDifference) return acceptedDifference;
+
   if (item.progress?.resolution === 'CONFIRMED_EXISTING') {
     return 'Lancamento existente confirmado nesta conciliacao.';
   }
@@ -536,7 +532,7 @@ export function buildCreditCardReconciliationCsv({
       {
         header: 'Status',
         getValue: (item) =>
-          getReconciliationStatusLabel(getReconciliationDisplayStatus(item))
+          getReconciliationStatusLabel(getDisplayedItemStatus(item))
       },
       {
         header: 'Motivo',

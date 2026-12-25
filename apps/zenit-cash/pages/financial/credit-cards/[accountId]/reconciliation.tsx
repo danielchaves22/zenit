@@ -41,6 +41,14 @@ import { useCreditCardOpenFinance } from '@/hooks/useCreditCardOpenFinance';
 import api from '@/lib/api';
 import { buildCreditCardReconciliationCsv } from '@/utils/creditCardCsv';
 import {
+  getAcceptedDifferenceLabel,
+  getDisplayedItemStatus,
+  getKeptCashAmount,
+  type ReconciliationItemProgress,
+  type ReconciliationItemResolution,
+  type ReconciliationItemStatus
+} from '@/utils/creditCardReconciliation';
+import {
   type CreditCardReconciliationSourceType,
   FinancialBank,
   getCreditCardReconciliationSourceType
@@ -50,7 +58,6 @@ import { getInvoiceDisplayStatus, getInvoiceDisplayStatusLabel } from '@/utils/c
 import { formatCalendarDate, getCalendarDateValue } from '@/utils/financialStatus';
 
 type StatementSourceType = CreditCardReconciliationSourceType | 'OPEN_FINANCE';
-type ReconciliationItemStatus = 'OK' | 'SIMILAR' | 'PENDING' | 'NOT_IMPORTABLE';
 type ReconciliationReason =
   | 'EXACT'
   | 'MAPPED_FIXED'
@@ -274,16 +281,9 @@ interface ReconciliationPreviewItem {
     | 'IDENTITY_CHANGED'
     | 'REVERSE_AMBIGUOUS'
     | 'UNCONFIRMED';
-  progress?: {
+  progress?: ReconciliationItemProgress & {
     itemId: string;
     identityKey: string;
-    resolution:
-      | 'PENDING'
-      | 'IMPORTED'
-      | 'LINKED_FIXED'
-      | 'CONFIRMED_EXISTING'
-      | 'IGNORED';
-    resolutionData?: Record<string, unknown> | null;
     terminal?: boolean;
     transactionIds?: number[];
     resolvedAt?: string | null;
@@ -343,9 +343,6 @@ interface ReconciliationCommitResult {
 }
 
 type ReconciliationSessionStatus = 'OPEN' | 'COMPLETED';
-type ReconciliationItemResolution = NonNullable<
-  ReconciliationPreviewItem['progress']
->['resolution'];
 
 type ReconciliationItemDecision =
   | 'CONFIRM_EXISTING'
@@ -613,14 +610,12 @@ function shouldShowMatchReason(item: ReconciliationPreviewItem) {
   const resolution = getItemResolution(item);
   return resolution !== 'CONFIRMED_EXISTING' &&
     (resolution !== 'LINKED_FIXED' || item.reason === 'AMOUNT_DIVERGENCE' ||
-      typeof item.progress?.resolutionData?.keptCashAmount === 'string');
+      getKeptCashAmount(item) !== null);
 }
 
 function getReasonLabel(item: ReconciliationPreviewItem) {
-  const kept = item.progress?.resolutionData?.keptCashAmount;
-  if (getItemResolution(item) === 'LINKED_FIXED' && typeof kept === 'string') {
-    return `Valor de ${formatCurrency(kept)} mantido no Cash. Diferença aceita de ${formatCurrency(Math.abs(Number(item.amount) - Number(kept)))}.`;
-  }
+  const acceptedDifference = getAcceptedDifferenceLabel(item);
+  if (acceptedDifference) return acceptedDifference;
   if (
     item.operationalMatchState === 'SUPPRESSED' ||
     item.progress?.resolutionData?.mode === 'AUTO_MATCH_SUPPRESSED'
@@ -972,12 +967,6 @@ function getItemResolution(item: ReconciliationPreviewItem): ReconciliationItemR
   // Match classification is only a suggestion. Resolution advances exclusively
   // when the persisted workspace contains an explicit human checkpoint.
   return 'PENDING';
-}
-
-function getDisplayedItemStatus(
-  item: ReconciliationPreviewItem
-): ReconciliationItemStatus {
-  return getItemResolution(item) === 'CONFIRMED_EXISTING' ? 'OK' : item.status;
 }
 
 function canIgnoreItem(item: ReconciliationPreviewItem) {

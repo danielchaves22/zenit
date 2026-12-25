@@ -125,6 +125,22 @@ export async function getCreditCardReconciliationSession(req: Request, res: Resp
   }
 }
 
+export async function refreshCreditCardReconciliationSession(req: Request, res: Response) {
+  try {
+    res.set('Cache-Control', 'private, no-store');
+    const { companyId, userId } = getUserContext(req);
+    const accountId = Number(req.params.accountId);
+    const result = await CreditCardReconciliationSessionService.refresh(
+      { accountId, companyId, userId, role: req.user.role, appKey: req.user.appKey },
+      Number(req.params.sessionId),
+      req.body
+    );
+    return res.status(200).json(result);
+  } catch (error: any) {
+    return handleSessionError(res, error, 'Erro ao atualizar a fatura da conciliação');
+  }
+}
+
 export async function analyzeCreditCardReconciliationValues(req: Request, res: Response) {
   try {
     const { companyId, userId } = getUserContext(req);

@@ -71,6 +71,7 @@ Confira compras, parcelas, IOF, juros e créditos antes de importar. Pagamentos 
 fatura não são importados como novas despesas. O saldo informado no OFX não é
 tratado como total das compras da fatura.
 
-Ao reenviar um arquivo ou alternar entre CSV e OFX, revise as correspondências com
-os lançamentos já registrados. Quando existir uma conciliação salva para a fatura,
-a troca do arquivo segue a confirmação de substituição apresentada pela tela.
+Para continuar uma conciliação em andamento, use **Atualizar fatura** e envie o
+arquivo completo no mesmo formato. Confira as diferenças antes de confirmar.
+Alternar entre CSV e OFX exige substituir a origem e refazer a revisão.
+Veja [como atualizar preservando as decisões anteriores](reconciliation-guide.md#atualizar-uma-fatura-em-andamento).

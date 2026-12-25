@@ -39,3 +39,14 @@ export function getAcceptedDifferenceLabel(item: ReconciliationItem) {
   const difference = Math.abs(Number(item.amount) - Number(kept));
   return `Valor de ${currency.format(Number(kept))} mantido no Cash. Diferença aceita de ${currency.format(difference)}.`;
 }
+
+export function readFileAsDataUrl(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    const fail = () => reject(new Error('Não foi possível ler o arquivo selecionado.'));
+    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : fail();
+    reader.onerror = fail;
+    reader.onabort = fail;
+    reader.readAsDataURL(file);
+  });
+}

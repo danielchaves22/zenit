@@ -11,6 +11,7 @@ export interface CreditCardOfxTransaction {
 }
 
 export interface CreditCardOfxStatement {
+  accountKey: string;
   endDate: string | null;
   transactions: CreditCardOfxTransaction[];
 }
@@ -177,5 +178,5 @@ export function parseCreditCardOfx(buffer: Buffer): CreditCardOfxStatement {
     return { id, ...row };
   });
 
-  return { endDate: normalizedEndDate, transactions };
+  return { accountKey: createHash('sha256').update(accountId).digest('hex'), endDate: normalizedEndDate, transactions };
 }

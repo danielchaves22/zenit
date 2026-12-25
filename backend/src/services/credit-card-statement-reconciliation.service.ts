@@ -1369,9 +1369,7 @@ function parseCaixaOpenStatementLine(params: {
 function parseCaixaOpenStatementText(text: string, fileName: string | null): ParsedStatement {
   const normalizedText = text.replace(/\uFEFF/g, '');
   const totalAmountMatch = normalizedText.match(/Total parcial \(R\$\):\s*([\d.,]+)([CD])?/i);
-  const statementDateMatch =
-    normalizedText.match(/Cot[açc][aã]o D[oó]lar em (\d{2}\/\d{2}\/\d{4})/i) ||
-    normalizedText.match(/Cotacao Dolar em (\d{2}\/\d{2}\/\d{4})/i);
+  const statementDateMatch = normalizedText.match(/Cota[çc][aã]o\s+D[oó]lar\s+em\s+(\d{2}\/\d{2}\/\d{4})/i);
 
   if (!totalAmountMatch) {
     throw new Error('Nao foi possivel identificar o total parcial da fatura aberta da Caixa');

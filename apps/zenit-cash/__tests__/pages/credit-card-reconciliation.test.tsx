@@ -2051,6 +2051,129 @@ describe('CreditCardReconciliationPage comparison views', () => {
       .toBeInTheDocument()
   })
 
+  describe('atualização da fatura em andamento', () => {
+    const url = '/financial/credit-cards/1/reconciliation/sessions/301/refresh'
+    const refresh = { name: 'Atualizar fatura' }
+    const confirm = { name: 'Confirmar atualização' }
+    const row = { id: 'bank-market', date: '2026-09-02', description: 'Compra no mercado', direction: 'DEBIT', amount: '100.00' }
+    const comparison = {
+      previewToken: 'b'.repeat(64), unchanged: false, previousTotal: '364.70', total: '417.45',
+      summary: { preservedCount: 2, unchangedCount: 2, addedCount: 1, changedCount: 2, removedCount: 1, ambiguousCount: 1 },
+      changes: [
+        { kind: 'ADDED', after: { ...row, id: 'new', description: 'Nova compra' } },
+        { kind: 'CHANGED', before: { ...row, resolution: 'LINKED_FIXED' }, after: { ...row, amount: '102.75' } },
+        { kind: 'REMOVED', before: { ...row, description: 'Compra ausente', resolution: 'IMPORTED' } },
+        { kind: 'AMBIGUOUS', after: { ...row, description: 'Compra repetida', installmentNumber: 2, totalInstallments: 3, cardSuffix: '1234' } },
+        { kind: 'CHANGED', reason: 'LINK_CHANGED', before: { ...row, description: 'Outro vínculo' }, after: row }
+      ]
+    }
+
+    async function resume(sourceType = 'NUBANK_CSV') {
+      const saved = buildWorkspace({ revision: 4 })
+      saved.session.sourceType = sourceType
+      saved.preview.statement = { ...preview.statement, sourceType }
+      const get = vi.mocked(api.get).getMockImplementation()!
+      vi.mocked(api.get).mockImplementation((url: string) => url.endsWith('/sessions/2026/9')
+        ? Promise.resolve({ data: saved }) : get(url))
+      const user = userEvent.setup({ applyAccept: false })
+      render(<CreditCardReconciliationPage />)
+      const button = await screen.findByRole('button', refresh)
+      await waitFor(() => expect(button).toBeEnabled())
+      await user.click(button)
+      return user
+    }
+
+    it('compara o arquivo da mesma origem e confirma com o token da prévia e os mesmos bytes', async () => {
+      const user = await resume()
+      const dialog = within(screen.getByRole('dialog', refresh))
+      const input = dialog.getByLabelText(/Selecione o arquivo atualizado/)
+      expect(input).toHaveAttribute('accept', '.csv')
+      await user.upload(input, new File(['outro formato'], 'fatura.ofx'))
+      expect(dialog.getByRole('alert')).toHaveTextContent('CSV do Nubank')
+      expect(api.post).not.toHaveBeenCalled()
+      const updated = buildWorkspace({ revision: 5, sourcePreview: {
+        ...preview, items: [{ ...previewItems[0], sourceDescription: 'Nova compra' }]
+      } })
+      vi.mocked(api.post).mockResolvedValueOnce({ data: comparison }).mockResolvedValueOnce({ data: updated })
+      await user.upload(input, new File(['novo'], 'setembro.csv', { type: 'text/csv' }))
+      const button = await dialog.findByRole('button', confirm)
+      const body = {
+        expectedRevision: 4, sourceType: 'NUBANK_CSV', fileName: 'setembro.csv',
+        fileBase64: 'data:text/csv;base64,bm92bw=='
+      }
+      expect(api.post).toHaveBeenCalledExactlyOnceWith(url, body, { signal: expect.any(AbortSignal) })
+      expect(dialog.getByText(/Decisões preservadas · 2/)).toBeVisible()
+      expect(dialog.getByText(/Compra no mercado .*102,75/)).toBeVisible()
+      expect(dialog.getByText(/Compra ausente .*Já importado/)).toBeVisible()
+      expect(dialog.getByText(/Compra repetida .*parcela 2\/3 · final 1234/)).toBeVisible()
+      expect(dialog.getByText('Revisar vínculo no Cash')).toBeVisible()
+      expect(dialog.getByText(/serão removidas da conciliação/)).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Reiniciar' })).toBeDisabled()
+      await user.click(button)
+      expect(api.post).toHaveBeenLastCalledWith(url, { ...body, previewToken: comparison.previewToken }, { signal: expect.any(AbortSignal) })
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(screen.getByText('Nova compra')).toBeVisible()
+      expect(screen.queryByText('Mercado no arquivo')).not.toBeInTheDocument()
+    })
+
+    it.each([
+      ['NUBANK_OFX', '.ofx', 'fatura.ofx'],
+      ['BRADESCO_CSV', '.csv', 'fatura.csv'],
+      ['CAIXA_PDF', '.pdf,.txt', 'fatura.pdf'],
+      ['CAIXA_PDF', '.pdf,.txt', 'fatura.txt']
+    ])('mantém a origem %s ao selecionar %s e permite cancelar a prévia de %s', async (sourceType, accept, name) => {
+      const user = await resume(sourceType)
+      vi.mocked(api.post).mockResolvedValueOnce({ data: comparison })
+      const input = screen.getByLabelText(/Selecione o arquivo atualizado/)
+      expect(input).toHaveAttribute('accept', accept)
+      await user.upload(input, new File(['fatura'], name))
+      await screen.findByRole('button', confirm)
+      await user.click(screen.getByRole('button', { name: 'Cancelar' }))
+      expect(api.post).toHaveBeenCalledExactlyOnceWith(url, {
+        sourceType, expectedRevision: 4, fileName: name, fileBase64: expect.stringMatching(/^data:.+;base64,/)
+      }, { signal: expect.any(AbortSignal) })
+      expect(screen.getByRole('button', refresh)).toBeEnabled()
+      expect(screen.getByText('Mercado no arquivo')).toBeVisible()
+    })
+
+    it('consulta a mesma fatura do Open Finance sob demanda e descarta o resultado se cancelar', async () => {
+      let resolve!: (response: { data: typeof comparison }) => void
+      vi.mocked(api.post).mockImplementationOnce(() => new Promise(r => { resolve = r }))
+      const user = await resume('OPEN_FINANCE')
+      expect(api.post).toHaveBeenCalledExactlyOnceWith(url, { expectedRevision: 4, sourceType: 'OPEN_FINANCE' }, { signal: expect.any(AbortSignal) })
+      expect(screen.getByRole('dialog', refresh)).toHaveTextContent('Comparando')
+      await user.click(screen.getByRole('button', { name: 'Cancelar' }))
+      expect(vi.mocked(api.post).mock.calls[0][2]?.signal?.aborted).toBe(true)
+      vi.mocked(api.post).mockResolvedValueOnce({ data: { ...comparison, unchanged: true } })
+      await user.click(screen.getByRole('button', refresh))
+      await act(async () => resolve({ data: comparison }))
+      expect(screen.getByRole('dialog', refresh)).toHaveTextContent('A fatura já está atualizada')
+      expect(screen.queryByRole('button', confirm)).not.toBeInTheDocument()
+      await user.keyboard('{Escape}')
+      expect(screen.getByText('Mercado no arquivo')).toBeVisible()
+      expect(api.post).toHaveBeenCalledTimes(2)
+    })
+
+    it('invalida a prévia quando o banco muda e recarrega a sessão em conflito de revisão', async () => {
+      vi.mocked(api.post).mockResolvedValueOnce({ data: comparison })
+        .mockRejectedValueOnce({ response: { status: 409, data: { error: 'A fatura mudou no banco.' } } })
+        .mockResolvedValueOnce({ data: { ...comparison, previewToken: 'c'.repeat(64) } })
+        .mockRejectedValueOnce({ response: { status: 409, data: { code: 'REVISION_CONFLICT', error: 'Sessão alterada.' } } })
+      const user = await resume('OPEN_FINANCE')
+      await user.click(await screen.findByRole('button', confirm))
+      expect(screen.getByRole('alert')).toHaveTextContent('A fatura mudou no banco.')
+      expect(screen.queryByRole('button', confirm)).not.toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: 'Consultar novamente' }))
+      await user.click(await screen.findByRole('button', confirm))
+      expect(api.post).toHaveBeenLastCalledWith(url, {
+        expectedRevision: 4, sourceType: 'OPEN_FINANCE', previewToken: 'c'.repeat(64)
+      }, { signal: expect.any(AbortSignal) })
+      expect(addToastMock).toHaveBeenCalledWith('Sessão alterada.', 'error')
+      expect(vi.mocked(api.get).mock.calls.filter(([url]) => url.endsWith('/sessions/2026/9'))).toHaveLength(2)
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
+  })
+
   it('substitui um CSV por OFX somente com confirmacao e protecao de sessao e revisao', async () => {
     vi.mocked(api.get).mockImplementation((url: string) => {
       if (url === '/financial/credit-cards') return Promise.resolve({ data: [card] })
@@ -2967,8 +3090,10 @@ describe('CreditCardReconciliationPage comparison views', () => {
     await screen.findByText('Mercado no arquivo')
     await user.click(screen.getByRole('button', { name: 'Concluir' }))
     expect(await screen.findByText('Concluida')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Atualizar fatura' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Reabrir' }))
     expect(await screen.findByText('Em andamento')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Atualizar fatura' })).toBeEnabled()
     await user.click(screen.getByRole('button', { name: 'Reiniciar' }))
 
     expect(

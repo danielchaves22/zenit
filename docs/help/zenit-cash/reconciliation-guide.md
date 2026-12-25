@@ -45,7 +45,16 @@ Ao sugerir uma descrição para uma nova despesa de cartão, o Cash também suge
 
 Quando uma despesa fixa já lançada tiver valor diferente do cobrado pelo banco, escolha **Vincular mantendo** para preservar o valor do Cash. O item passa para **OK** e a diferença aceita continua visível na conferência e no CSV. Use **Ajustar e vincular** para aplicar o valor da fatura àquela ocorrência. As duas opções mantêm o valor cadastrado para os próximos meses.
 
-Se a fatura mudar antes da confirmação, consulte de novo. Para uma referência já em conciliação, confirme a substituição da sessão somente se quiser trocar sua origem. Os lançamentos já criados no Cash são preservados.
+### Atualizar uma fatura em andamento
+
+1. Abra a conciliação do cartão e confira o vencimento. Salve as decisões que deseja manter. As seleções e edições em rascunho são descartadas ao aplicar a atualização.
+2. Clique em **Atualizar fatura**. O Open Finance consulta a mesma fatura do cartão. Se começou com um arquivo, selecione a versão completa e atualizada no mesmo formato.
+3. Compare os totais, as decisões preservadas e as diferenças. **Cancelar** mantém a versão anterior. Se a prévia estiver correta, clique em **Confirmar atualização**.
+4. Confira os itens novos, alterados ou ambíguos. Se uma compra saiu da fatura, o lançamento correspondente continua no Cash. Confira também os lançamentos existentes antes de importar para evitar duplicidade.
+
+O Cash mantém os vínculos válidos, as diferenças aceitas e as decisões de ignorar quando identifica a mesma compra sem ambiguidade. A atualização não cria, altera nem exclui lançamentos financeiros. Se o banco mudar a fatura durante a conferência, consulte de novo.
+
+Para atualizar uma conciliação concluída, use **Reabrir** primeiro. Faturas já liquidadas ficam bloqueadas. Use **Reiniciar** ou confirme a substituição de origem somente se quiser refazer a revisão.
 
 ## Nova conciliação durante a transição
 

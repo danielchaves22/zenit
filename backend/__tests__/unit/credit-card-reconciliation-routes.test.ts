@@ -2,12 +2,15 @@ import financialRouter from '../../src/routes/financial.routes';
 import {
   analyzeCreditCardReconciliationValues,
   commitCreditCardReconciliation,
-  commitCreditCardReconciliationSession
+  commitCreditCardReconciliationSession,
+  refreshCreditCardReconciliationSession
 } from '../../src/controllers/credit-card-reconciliation.controller';
 import CreditCardStatementReconciliationService, {
   CreditCardReconciliationItemCommitError
 } from '../../src/services/credit-card-statement-reconciliation.service';
-import CreditCardReconciliationSessionService from '../../src/services/credit-card-reconciliation-session.service';
+import CreditCardReconciliationSessionService, {
+  CreditCardReconciliationSessionError
+} from '../../src/services/credit-card-reconciliation-session.service';
 
 function validationMiddleware(path: string, method: 'get' | 'post') {
   const layer = (financialRouter as any).stack.find(
@@ -23,6 +26,7 @@ function validationMiddleware(path: string, method: 'get' | 'post') {
 
 function responseDouble() {
   const response: any = {
+    set: jest.fn(() => response),
     status: jest.fn(() => response),
     json: jest.fn(() => response)
   };
@@ -30,6 +34,71 @@ function responseDouble() {
 }
 
 describe('credit-card reconciliation session route validation boundaries', () => {
+  describe('refresh of an existing statement', () => {
+    const path = '/credit-cards/:accountId/reconciliation/sessions/:sessionId/refresh';
+    const file = { sourceType: 'NUBANK_CSV', fileBase64: 'YQ==', fileName: 'invoice.csv' };
+    const bank = { sourceType: 'OPEN_FINANCE' };
+    const previewToken = 'a'.repeat(64);
+
+    it.each([bank, file, { ...bank, previewToken }, { ...file, previewToken }])(
+      'takes only the authorized target and the review input for %j',
+      (input) => {
+        const req: any = {
+          method: 'POST', params: { accountId: '12', sessionId: '34' },
+          query: { sessionId: '99', previewToken: 'f'.repeat(64) },
+          body: { ...input, expectedRevision: '2', accountId: '88', sessionId: '77' }
+        };
+        const next = jest.fn();
+        validationMiddleware(path, 'post')(req, responseDouble(), next);
+        expect(next).toHaveBeenCalledTimes(1);
+        expect(req.params).toEqual({ accountId: 12, sessionId: 34 });
+        expect(req.body).toEqual({ ...input, expectedRevision: 2 });
+      }
+    );
+
+    it.each([
+      { ...bank, billKey: 'b'.repeat(64) },
+      { ...bank, fileName: 'fake.json', fileBase64: 'YQ==' },
+      { ...bank, movements: [] },
+      { ...file, targetReferenceMonth: 7 },
+      { ...file, replace: true },
+      { ...file, fileName: ' ' },
+      { ...file, fileBase64: undefined },
+      { ...bank, previewToken: '' },
+      { ...file, previewToken: 'x'.repeat(64) },
+      { ...bank, expectedRevision: 0 }
+    ])('rejects invalid or unreviewed overrides for %j', (input) => {
+      const req = {
+        method: 'POST', params: { accountId: '12', sessionId: '34' }, query: {},
+        body: { expectedRevision: 1, ...input }
+      };
+      const next = jest.fn();
+      const response = responseDouble();
+      validationMiddleware(path, 'post')(req, response, next);
+      expect(next).not.toHaveBeenCalled();
+      expect(response.status).toHaveBeenCalledWith(400);
+    });
+
+    it('passes the authenticated scope and returns stale previews as non-cacheable conflicts', async () => {
+      const refresh = jest.spyOn(CreditCardReconciliationSessionService, 'refresh')
+        .mockRejectedValueOnce(new CreditCardReconciliationSessionError('Prévia desatualizada', 'REVISION_CONFLICT', 409));
+      const user = { companyId: 1, userId: 2, role: 'ADMIN', appKey: 'ZENIT_CASH' };
+      const body = { ...bank, expectedRevision: 2, previewToken };
+      const response = responseDouble();
+      try {
+        await refreshCreditCardReconciliationSession({
+          user, params: { accountId: '12', sessionId: '34' }, body
+        } as any, response);
+        expect(refresh).toHaveBeenCalledWith({ ...user, accountId: 12 }, 34, body);
+        expect(response.set).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
+        expect(response.status).toHaveBeenCalledWith(409);
+        expect(response.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'REVISION_CONFLICT' }));
+      } finally {
+        refresh.mockRestore();
+      }
+    });
+  });
+
   it.each([
     [{}, true],
     [{ fileBase64: 'YQ==', fileName: 'fake.json' }, false],

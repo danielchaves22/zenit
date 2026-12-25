@@ -53,6 +53,7 @@ import {
   decideCreditCardReconciliationItemSchema,
   getCreditCardReconciliationSessionSchema,
   previewCreditCardReconciliationSchema,
+  refreshCreditCardReconciliationSessionSchema,
   resetCreditCardReconciliationSessionSchema,
   startCreditCardReconciliationSessionSchema,
   updateCreditCardReconciliationSessionStatusSchema
@@ -202,6 +203,7 @@ import {
   decideCreditCardReconciliationItem,
   getCreditCardReconciliationSession,
   previewCreditCardReconciliation,
+  refreshCreditCardReconciliationSession,
   resetCreditCardReconciliationSession,
   startCreditCardReconciliationSession,
   updateCreditCardReconciliationSessionStatus
@@ -317,6 +319,7 @@ router.post('/credit-cards/:accountId/reconciliation/preview', requireFeaturePer
 router.post('/credit-cards/:accountId/reconciliation/commit', requireFeaturePermission('FINANCIAL_ACCOUNTS'), requireAccountAccess('accountId'), validate(commitCreditCardReconciliationSchema, { source: ['body', 'params'] }), commitCreditCardReconciliation);
 router.post('/credit-cards/:accountId/reconciliation/sessions', requireFeaturePermission('FINANCIAL_ACCOUNTS'), requireAccountAccess('accountId'), validate(startCreditCardReconciliationSessionSchema, { source: ['body', 'params'] }), startCreditCardReconciliationSession);
 router.get('/credit-cards/:accountId/reconciliation/sessions/:referenceYear/:referenceMonth', requireFeaturePermission('FINANCIAL_ACCOUNTS'), requireAccountAccess('accountId'), validate(getCreditCardReconciliationSessionSchema, { source: 'params' }), getCreditCardReconciliationSession);
+router.post('/credit-cards/:accountId/reconciliation/sessions/:sessionId/refresh', requireFeaturePermission('FINANCIAL_ACCOUNTS'), requireAccountAccess('accountId'), validate(refreshCreditCardReconciliationSessionSchema, { source: ['body', 'params'] }), refreshCreditCardReconciliationSession);
 router.post('/credit-cards/:accountId/reconciliation/sessions/:sessionId/value-analysis', requireFeaturePermission('FINANCIAL_ACCOUNTS'), requireAccountAccess('accountId'), creditCardValueAnalysisLimit, validate(analyzeCreditCardReconciliationValuesSchema, { source: ['body', 'params'] }), analyzeCreditCardReconciliationValues);
 router.post('/credit-cards/:accountId/reconciliation/sessions/:sessionId/commit', requireFeaturePermission('FINANCIAL_ACCOUNTS'), requireAccountAccess('accountId'), validate(commitCreditCardReconciliationSessionSchema, { source: ['body', 'params'] }), commitCreditCardReconciliationSession);
 router.post('/credit-cards/:accountId/reconciliation/sessions/:sessionId/items/:itemId/decision', requireFeaturePermission('FINANCIAL_ACCOUNTS'), requireAccountAccess('accountId'), validate(decideCreditCardReconciliationItemSchema, { source: ['body', 'params'] }), decideCreditCardReconciliationItem);

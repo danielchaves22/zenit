@@ -189,6 +189,23 @@ export const getCreditCardReconciliationSessionSchema = z.object({
   referenceMonth: targetReferenceMonthSchema
 });
 
+const refreshTarget = z.object({
+  accountId: z.coerce.number().int().positive(),
+  sessionId: sessionIdSchema,
+  expectedRevision: expectedRevisionSchema,
+  previewToken: z.string().regex(/^[a-f0-9]{64}$/, 'Prévia de atualização inválida.').optional()
+}).strict();
+
+// The target invoice and Open Finance bill always come from the saved session.
+export const refreshCreditCardReconciliationSessionSchema = z.discriminatedUnion('sourceType', [
+  refreshTarget.extend({
+    sourceType: sourceTypeSchema,
+    fileBase64: fileBase64Schema,
+    fileName: z.string().trim().min(1, 'Nome do arquivo e obrigatorio').max(255)
+  }),
+  refreshTarget.extend({ sourceType: z.literal('OPEN_FINANCE') })
+]);
+
 export const commitCreditCardReconciliationSessionSchema = z.object({
   accountId: z.coerce.number().int().positive(),
   sessionId: sessionIdSchema,

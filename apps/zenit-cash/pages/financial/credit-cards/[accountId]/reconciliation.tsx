@@ -15,6 +15,7 @@ import {
   Upload
 } from 'lucide-react';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
+import { CreditCardReconciliationRefresh } from '@/components/financial/CreditCardReconciliationRefresh';
 import CategorySelect, { type CategoryOption } from '@/components/financial/CategorySelect';
 import {
   CreditCardOpenFinanceSource,
@@ -44,6 +45,7 @@ import {
   getAcceptedDifferenceLabel,
   getDisplayedItemStatus,
   getKeptCashAmount,
+  readFileAsDataUrl,
   type ReconciliationItemProgress,
   type ReconciliationItemResolution,
   type ReconciliationItemStatus
@@ -1433,24 +1435,6 @@ function isOfxStatementFile(file: File) {
   );
 }
 
-function readFileAsDataUrl(file: File) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-
-    reader.onload = () => {
-      if (typeof reader.result !== 'string') {
-        reject(new Error('Nao foi possivel ler o arquivo selecionado'));
-        return;
-      }
-
-      resolve(reader.result);
-    };
-
-    reader.onerror = () => reject(new Error('Nao foi possivel ler o arquivo selecionado'));
-    reader.readAsDataURL(file);
-  });
-}
-
 interface SystemInvoiceTransactionRow {
   rowId: string;
   transactionKey: string;
@@ -2454,7 +2438,7 @@ function CreditCardReconciliationPageInner() {
   const [sessionLoading, setSessionLoading] = useState(false);
   const [sessionReadyTargetKey, setSessionReadyTargetKey] = useState('');
   const [sessionActionLoading, setSessionActionLoading] = useState<
-    'START' | 'STATUS' | 'RESET' | null
+    'START' | 'STATUS' | 'RESET' | 'REFRESH' | null
   >(null);
   const [decisionItemIds, setDecisionItemIds] = useState<string[]>([]);
   const [preview, setPreview] = useState<ReconciliationPreview | null>(null);
@@ -3374,9 +3358,7 @@ function CreditCardReconciliationPageInner() {
         confirmation.confirm(
           {
             title: bankData || isOpenFinancePreview ? 'Substituir origem da conciliação?' : 'Substituir arquivo da conciliação?',
-            message: bankData || isOpenFinancePreview
-              ? 'Já existe uma conciliação para esta referência. A prévia salva e as decisões de revisão serão substituídas. Os lançamentos e os vínculos já efetivados serão preservados.'
-              : 'Já existe uma conciliação em andamento para esta referência com outro arquivo. O arquivo salvo e os checkpoints atuais serão substituídos. Os lançamentos financeiros e os vínculos já efetivados serão preservados.',
+            message: 'A substituição reinicia a revisão e remove as decisões da conciliação. Os lançamentos financeiros permanecem no Cash. Para preservar as decisões na mesma origem, cancele e escolha “Atualizar fatura” na conciliação em andamento.',
             confirmText: 'Substituir e reiniciar',
             cancelText: 'Cancelar',
             type: 'danger'
@@ -3526,6 +3508,7 @@ function CreditCardReconciliationPageInner() {
     }
 
     selectedTargetInvoiceKeyRef.current = nextTargetInvoiceKey;
+    setSessionActionLoading(current => current === 'REFRESH' ? null : current);
     previewRequestIdRef.current += 1;
     sessionRequestIdRef.current += 1;
     targetInvoiceDetailRequestIdRef.current += 1;
@@ -4214,15 +4197,17 @@ function CreditCardReconciliationPageInner() {
 
   return (
     <DashboardLayout title={card ? `Conciliacao de ${card.name}` : 'Conciliacao de cartao'}>
-      <Breadcrumb
-        items={[
-          { label: 'Dashboard', href: '/' },
-          { label: 'Financeiro' },
-          { label: 'Cartoes e Faturas', href: '/financial/credit-cards' },
-          { label: card?.name || 'Cartao', href: `/financial/credit-cards/${accountId}/invoices` },
-          { label: 'Conciliacao' }
-        ]}
-      />
+      <div className="[&>nav]:flex-wrap [&>nav]:gap-y-1 [overflow-wrap:anywhere]">
+        <Breadcrumb
+          items={[
+            { label: 'Dashboard', href: '/' },
+            { label: 'Financeiro' },
+            { label: 'Cartões e faturas', href: '/financial/credit-cards' },
+            { label: card?.name || 'Cartão', href: `/financial/credit-cards/${accountId}/invoices` },
+            { label: 'Conciliação' }
+          ]}
+        />
+      </div>
 
       <div className="mb-6 mt-4 flex flex-wrap items-start justify-between gap-4">
         <div>
@@ -4526,6 +4511,23 @@ function CreditCardReconciliationPageInner() {
                     >
                       {session.status === 'COMPLETED' ? 'Concluida' : 'Em andamento'}
                     </span>
+                    {session.status === 'OPEN' && selectedTargetInvoice && (
+                      <CreditCardReconciliationRefresh
+                        key={`${session.id}:${session.revision}`}
+                        session={session}
+                        dueDate={isOpenFinancePreview ? preview.statement.dueDate : selectedTargetInvoice.dueDate}
+                        disabled={fileSelectionDisabled || Boolean(creditItem) || confirmation.isOpen}
+                        active={sessionActionLoading === 'REFRESH'}
+                        hasDrafts={Boolean(Object.keys(draftEdits).length || Object.keys(localSystemSelections).length || selectedItemIds.length)}
+                        onActiveChange={active => setSessionActionLoading(active ? 'REFRESH' : null)}
+                        onConflict={() => void fetchReconciliationSession(selectedTargetInvoice)}
+                        onApply={(workspace: ReconciliationWorkspace) => {
+                          applyWorkspace(workspace, { resetTransient: true });
+                          void fetchTargetInvoiceDetail(selectedTargetInvoice);
+                          addToast('Fatura atualizada. Confira os itens em aberto.', 'success');
+                        }}
+                      />
+                    )}
                     {session.status === 'COMPLETED' ? (
                       <Button
                         variant="outline"

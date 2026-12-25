@@ -254,6 +254,58 @@ describe('Credit-card reconciliation persisted sessions', () => {
       expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(1);
     });
 
+    it('refreshes only the saved Open Finance bill and binds confirmation to the reviewed bank data', async () => {
+      const service = CreditCardReconciliationSessionService;
+      const { session, preview } = await service.start(context, input);
+      const item = preview.items.find(row => row.kind === 'INSTALLMENT')!;
+      const imported = await service.commit(context, session.id, session.revision, [
+        { itemId: item.id, description: 'Material de escritório', categoryId }
+      ]);
+      const request = { sourceType: input.sourceType, expectedRevision: imported.session.revision };
+      const saved = await prisma.creditCardReconciliationItem.findFirstOrThrow({
+        where: { sessionId: session.id, sourceItemId: item.id }, include: { transactions: true, descriptionHistory: true }
+      });
+      expect(saved.descriptionHistory?.sourceDescription).toBe('Loja');
+      const read = jest.mocked(cardApi.readCardBill);
+      read.mockClear();
+      await expect(service.refresh({ ...context, userId: userId + 1 }, session.id, request))
+        .rejects.toMatchObject({ status: 403 });
+      expect(read).not.toHaveBeenCalled();
+      await expect(service.refresh(context, session.id, request)).resolves.toMatchObject({ unchanged: true });
+
+      const extra = { ...purchase, id: 'coffee', description: 'Café', amount: '9.00',
+        installmentNumber: null, totalInstallments: null, purchaseDate: null };
+      const updated = { ...bill, bill: { ...bill.bill, totalAmount: '56.00' }, movements: [extra, ...bill.movements] };
+      read.mockResolvedValue(updated);
+      const plan = await service.refresh(context, session.id, request);
+      expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ userId, companyId, accountId }), input.billKey);
+      expect(plan).toMatchObject({
+        unchanged: false, summary: { preservedCount: 1, addedCount: 1, changedCount: 0, removedCount: 0 },
+        changes: [{ kind: 'ADDED', after: { description: 'Café' } }]
+      });
+      const confirm = { ...request, previewToken: plan.previewToken };
+      read.mockResolvedValueOnce({ ...updated, movements: [{ ...extra, amount: '10.00' }, ...bill.movements] });
+      await expect(service.refresh(context, session.id, confirm)).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+      expect(await service.get(context, 2026, 8)).toMatchObject({
+        session: { revision: request.expectedRevision }, progress: { totalCount: 2, importedCount: 1 }
+      });
+      const applied = await service.refresh(context, session.id, confirm);
+      expect(applied.progress).toMatchObject({ totalCount: 3, importedCount: 1, pendingCount: 1 });
+      expect(applied.preview.items.find(row => row.id === item.id)?.progress.resolution).toBe('IMPORTED');
+      expect(await prisma.creditCardReconciliationItem.findUniqueOrThrow({
+        where: { id: saved.id }, include: { transactions: true, descriptionHistory: true }
+      })).toMatchObject({ sourceItemId: item.id, transactions: saved.transactions, descriptionHistory: saved.descriptionHistory });
+      expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(1);
+
+      const added = applied.preview.items.find(row => row.sourceDescription === 'Café')!;
+      expect(added.progress.resolution).toBe('PENDING');
+      const result = await service.commit(context, session.id, applied.session.revision, [
+        { itemId: added.id, description: 'Café da manhã', categoryId }
+      ]);
+      expect(result.progress).toMatchObject({ importedCount: 2, pendingCount: 0 });
+      expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(2);
+    });
+
     it('suggests the most frequent category for the Cash name on an Open Finance purchase and refreshes it on resume', async () => {
       const service = CreditCardReconciliationSessionService;
       const description = 'Estacionamento do centro';
@@ -709,6 +761,218 @@ describe('Credit-card reconciliation persisted sessions', () => {
       .rejects.toThrow('Fonte de conciliacao incompativel com o banco do cartao');
     expect(await prisma.creditCardReconciliationSession.count({ where: { accountId } })).toBe(0);
     expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(0);
+  });
+
+  describe('manual statement refresh', () => {
+    const service = CreditCardReconciliationSessionService;
+    const csv = { sourceType: 'NUBANK_CSV' as const, fileName: 'agosto.csv' };
+    const target = { targetReferenceYear: 2026, targetReferenceMonth: 8 };
+
+    it.each(['CAIXA_PDF', 'BRADESCO_CSV'] as const)('updates the open %s statement with a new export date', async sourceType => {
+      const caixa = sourceType === 'CAIXA_PDF';
+      await prisma.financialAccount.update({
+        where: { id: accountId }, data: {
+          bankCode: caixa ? 'CAIXA_ECONOMICA_FEDERAL' : 'BRADESCO',
+          bankName: caixa ? 'Caixa Econômica Federal' : 'Bradesco'
+        }
+      });
+      function statement(newer: boolean) {
+        const date = newer ? '05/08/2026' : '04/08/2026';
+        const total = newer ? '41,00' : '25,00';
+        const lines = caixa ? [
+          `Total parcial (R$):\t${total}D`, `Cotação Dólar em ${date} (R$):\t5,3825`,
+          'Seta  TESTE - 000000XXXXXX1234', 'Movimentações Nacionais em Reais (R$)',
+          ...(newer ? ['05/08\tFARMACIA\t\t16,00'] : []), '02/08\tLIVRARIA\t\t25,00'
+        ] : [
+          `Data: ${date} 08:00:00`, 'TESTE ;;; 1234', 'Data;Histórico;Valor(US$);Valor(R$);',
+          ...(newer ? ['05/08;FARMACIA;0,00;16,00'] : []), '02/08;LIVRARIA;0,00;25,00',
+          `Total da fatura em Real: ;;;${total}`
+        ];
+        return { sourceType, fileName: caixa ? 'fatura.txt' : 'fatura.csv',
+          fileBase64: Buffer.from(lines.join('\n'), caixa ? 'utf8' : 'latin1').toString('base64') };
+      }
+      const { session, preview } = await service.start(context, { ...target, ...statement(false) });
+      const ignored = await service.decide(context, session.id, preview.items[0].id,
+        { expectedRevision: session.revision, decision: 'IGNORE' });
+      const request = { ...statement(true), expectedRevision: ignored.session.revision };
+      const plan = await service.refresh(context, session.id, request);
+      expect(plan.summary).toMatchObject({ preservedCount: 1, addedCount: 1 });
+      const result = await service.refresh(context, session.id, { ...request, previewToken: plan.previewToken });
+      expect(result.preview.items.map(row => row.progress.resolution)).toEqual(['PENDING', 'IGNORED']);
+    });
+
+    it('rejects a different OFX card or unrelated statement and follows a charge by FITID', async () => {
+      const original = { id: 'original', date: '20260804', amount: '-37.00', description: 'Livraria' };
+      const other = { id: 'other', date: '20260805', amount: '-10.00', description: 'Padaria' };
+      const ofx = (rows: typeof original[], card = 'first-card') => ({
+        sourceType: 'NUBANK_OFX' as const, fileName: 'agosto.ofx',
+        fileBase64: creditCardOfx(rows, { accountId: card, endDate: '20260810' }).toString('base64')
+      });
+      const { session, preview } = await service.start(context, { ...target, ...ofx([original]) });
+      const ignored = await service.decide(context, session.id, preview.items[0].id,
+        { expectedRevision: session.revision, decision: 'IGNORE' });
+      const expectedRevision = ignored.session.revision;
+      for (const unrelated of [ofx([original], 'second-card'), ofx([other])]) {
+        await expect(service.refresh(context, session.id, { ...unrelated, expectedRevision }))
+          .rejects.toMatchObject({ code: 'SESSION_FILE_CONFLICT' });
+      }
+      const request = { ...ofx([other, original]), expectedRevision };
+      const { previewToken } = await service.refresh(context, session.id, request);
+      const applied = await service.refresh(context, session.id, { ...request, previewToken });
+      expect(applied.preview.items.map(item => item.progress.resolution)).toEqual(['PENDING', 'IGNORED']);
+      expect(applied.preview.items[1].id).toBe(preview.items[0].id);
+    });
+
+    it('moves the original decisions with the CSV purchases, even when their source IDs swap', async () => {
+      const rows: Array<[string, string, string]> = [
+        ['2026-08-01', 'Padaria', '23,00'],
+        ['2026-08-02', 'Taxi', '12,00'],
+        ['2026-08-03', 'Livraria', '85,00'],
+        ['2026-08-04', 'Café', '9,00'],
+        ['2026-08-05', 'Cinema', '30,00']
+      ];
+      const { session, preview } = await service.start(context, { ...target, ...csv, fileBase64: nubankFile(rows) });
+      const [bakery, taxi, books, coffee, cinema] = preview.items;
+      const imported = await service.commit(context, session.id, session.revision, [
+        { itemId: bakery.id, description: 'Pão de queijo', categoryId }
+      ]);
+      const invoice = await prisma.creditCardInvoice.findFirstOrThrow({ where: { accountId } });
+      const selected = await prisma.financialTransaction.create({ data: {
+        description: 'Livros', amount: 85, date: new Date('2026-08-03T12:00:00Z'),
+        type: 'EXPENSE', status: 'COMPLETED', fromAccountId: accountId, creditCardInvoiceId: invoice.id,
+        companyId, categoryId, createdBy: userId
+      } });
+      const confirmed = await service.decide(context, session.id, books.id, {
+        expectedRevision: imported.session.revision, decision: 'CONFIRM_EXISTING', transactionIds: [selected.id]
+      });
+      let expectedRevision = confirmed.session.revision;
+      for (const row of [taxi, coffee, cinema]) {
+        const ignored = await service.decide(context, session.id, row.id, { expectedRevision, decision: 'IGNORE' });
+        expectedRevision = ignored.session.revision;
+      }
+      const evidence = () => prisma.creditCardReconciliationItem.findMany({
+        where: { sessionId: session.id }, orderBy: { position: 'asc' },
+        include: { transactions: true, descriptionHistory: true }
+      });
+      const before = await evidence();
+      const request = { ...csv, expectedRevision, fileBase64: nubankFile([
+        rows[1], rows[0], ['2026-08-06', 'Mercado', '42,00'], rows[2], ['2026-08-04', 'Café', '11,00']
+      ]) };
+      const plan = await service.refresh(context, session.id, request);
+      expect(plan.summary).toMatchObject({
+        preservedCount: 3, unchangedCount: 3, addedCount: 1, changedCount: 1, removedCount: 1, ambiguousCount: 0
+      });
+      expect(plan.changes).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'REMOVED', before: expect.objectContaining({ description: 'Cinema' }) }),
+        expect.objectContaining({ kind: 'CHANGED', after: expect.objectContaining({ description: 'Café' }) })
+      ]));
+      expect(await evidence()).toEqual(before);
+      const confirm = { ...request, previewToken: plan.previewToken };
+      const applied = await service.refresh(context, session.id, confirm);
+      expect(applied.session).toMatchObject({ id: session.id, revision: expectedRevision + 1 });
+      expect(applied.preview.items.map(row => [row.sourceDescription, row.progress.resolution])).toEqual([
+        ['Taxi', 'IGNORED'], ['Padaria', 'IMPORTED'], ['Mercado', 'PENDING'],
+        ['Livraria', 'CONFIRMED_EXISTING'], ['Café', 'PENDING']
+      ]);
+      const after = await evidence();
+      expect(after[0].id).toBe(before[1].id);
+      for (const [oldRow, newRow] of [[before[0], after[1]], [before[2], after[3]]]) {
+        expect(oldRow.transactions).toHaveLength(1);
+        expect(oldRow.descriptionHistory).not.toBeNull();
+        expect(newRow).toMatchObject({
+          id: oldRow.id, transactions: oldRow.transactions, descriptionHistory: oldRow.descriptionHistory
+        });
+      }
+      await expect(service.refresh(context, session.id, confirm)).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+      expect((await service.get(context, 2026, 8)).progress).toMatchObject({
+        importedCount: 1, ignoredCount: 1, confirmedExistingCount: 1, pendingCount: 2
+      });
+      expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(2);
+    });
+
+    it('keeps the explicitly accepted cent when an updated CSV inserts another purchase first', async () => {
+      const closingDate = new Date('2026-08-10T12:00:00Z');
+      const template = await prisma.recurringTransaction.create({ data: {
+        description: 'Assinatura', amount: 68.75, type: 'EXPENSE', frequency: 'MONTHLY',
+        startDate: new Date('2026-01-01T12:00:00Z'), nextDueDate: closingDate,
+        fromAccountId: accountId, categoryId, companyId, createdBy: userId
+      } });
+      try {
+        const { transaction } = await FixedTransactionService.materializeOccurrence({
+          companyId, userId, templateId: template.id, occurrenceDate: closingDate
+        });
+        const charge: [string, string, string] = ['2026-08-02', 'Assinatura mensal', '68,76'];
+        const { session, preview } = await service.start(context, { ...target, ...csv, fileBase64: nubankFile([charge]) });
+        const linked = await service.commit(context, session.id, session.revision, [{
+          itemId: preview.items[0].id, action: 'LINK_FIXED', fixedTemplateId: template.id,
+          occurrenceKey: `${template.id}:2026-08`, fixedTransactionId: transaction.id, keepCashAmount: '68.75'
+        }]);
+        expect(linked.progress.linkedFixedCount).toBe(1);
+        const request = { ...csv, expectedRevision: linked.session.revision,
+          fileBase64: nubankFile([['2026-08-03', 'Outra compra', '20,00'], charge]) };
+        const { previewToken } = await service.refresh(context, session.id, request);
+        const result = await service.refresh(context, session.id, { ...request, previewToken });
+        expect(result.preview.items[1]).toMatchObject({
+          amount: '68.76', progress: { resolution: 'LINKED_FIXED', transactionIds: [transaction.id],
+            resolutionData: { keptCashAmount: '68.75', mode: 'MATERIALIZED_FIXED' } }
+        });
+        const expenses = await prisma.financialTransaction.findMany({ where: { companyId } });
+        expect(expenses.map(row => row.amount.toString())).toEqual(['68.75']);
+      } finally {
+        await prisma.financialTransaction.deleteMany({ where: { companyId, recurringTransactionId: template.id } });
+        await prisma.recurringTransaction.delete({ where: { id: template.id } });
+      }
+    });
+
+    it('rechecks a linked Cash transaction before applying, including after a line was renumbered', async () => {
+      const charge: [string, string, string] = ['2026-08-04', 'Café', '9,00'];
+      const { session, preview } = await service.start(context, { ...target, ...csv, fileBase64: nubankFile([charge]) });
+      const imported = await service.commit(context, session.id, session.revision, [
+        { itemId: preview.items[0].id, description: 'Café da manhã', categoryId }
+      ]);
+      const transaction = await prisma.financialTransaction.findFirstOrThrow({ where: { companyId } });
+      const request = {
+        ...csv, expectedRevision: imported.session.revision,
+        fileBase64: nubankFile([['2026-08-05', 'Padaria', '15,00'], charge])
+      };
+      const first = await service.refresh(context, session.id, request);
+      expect(first.summary.preservedCount).toBe(1);
+      await prisma.financialTransaction.update({ where: { id: transaction.id }, data: { amount: 12 } });
+      await expect(service.refresh(context, session.id, { ...request, previewToken: first.previewToken }))
+        .rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+      const next = await service.refresh(context, session.id, request);
+      expect(next.summary).toMatchObject({ preservedCount: 0, changedCount: 1, addedCount: 1 });
+      expect(next.changes).toContainEqual(expect.objectContaining({
+        kind: 'CHANGED', reason: 'LINK_CHANGED',
+        before: expect.objectContaining({ id: preview.items[0].id, resolution: 'IMPORTED' }),
+        after: expect.objectContaining({ description: 'Café' })
+      }));
+      const applied = await service.refresh(context, session.id, { ...request, previewToken: next.previewToken });
+      expect(applied.progress).toMatchObject({ importedCount: 0, pendingCount: 2 });
+      const remaining = await prisma.financialTransaction.findMany({ where: { companyId } });
+      expect(remaining.map(row => [row.id, row.amount.toString()])).toEqual([[transaction.id, '12']]);
+    });
+
+    it('rejects a different source, a stale revision, a completed review and a settled invoice', async () => {
+      const source = { ...csv, fileBase64: nubankFile([['2026-08-04', 'Café', '9,00']]) };
+      const { session, preview } = await service.start(context, { ...target, ...source });
+      const request = { ...source, expectedRevision: session.revision };
+      await expect(service.refresh(context, session.id, { ...request, sourceType: 'NUBANK_OFX' }))
+        .rejects.toMatchObject({ code: 'SESSION_FILE_CONFLICT' });
+      const ignored = await service.decide(context, session.id, preview.items[0].id,
+        { expectedRevision: session.revision, decision: 'IGNORE' });
+      await expect(service.refresh(context, session.id, request)).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+      const completed = await service.updateStatus(context, session.id, ignored.session.revision, 'COMPLETED');
+      await expect(service.refresh(context, session.id, { ...source, expectedRevision: completed.session.revision }))
+        .rejects.toMatchObject({ code: 'SESSION_COMPLETED' });
+      const reopened = await service.updateStatus(context, session.id, completed.session.revision, 'OPEN');
+      await prisma.creditCardInvoice.create({ data: {
+        accountId, referenceYear: 2026, referenceMonth: 8, status: 'PAID', totalAmount: 0,
+        closingDate: new Date('2026-08-10T12:00:00Z'), dueDate: new Date('2026-08-15T12:00:00Z')
+      } });
+      await expect(service.refresh(context, session.id, { ...source, expectedRevision: reopened.session.revision }))
+        .rejects.toMatchObject({ code: 'SESSION_TARGET_PAID' });
+    });
   });
 
   it('starts once per invoice, resumes the same hash without AI or revision changes, and replaces by exact CAS', async () => {

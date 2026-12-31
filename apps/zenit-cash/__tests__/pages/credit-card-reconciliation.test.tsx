@@ -732,14 +732,14 @@ describe('CreditCardReconciliationPage comparison views', () => {
       items: [bankItem, { ...previewItems[5], totalInstallments: 3, installmentNumber: 2, openFinance: {} }]
     }
 
-    function setup({ linked = true, unsupported = false, crossMonth = false, empty = false, paid = false } = {}) {
+    function setup({ linked = true, unsupported = false, crossMonth = false, empty = false, paid = false, unassigned = bills.unassigned } = {}) {
       const fallback = vi.mocked(api.get).getMockImplementation()!
       vi.mocked(api.get).mockImplementation((url: string) => {
         if (url === '/financial/open-finance/links') {
           const link = { accountId: 1, bankName: bills.bankName, maskedNumber: bills.maskedNumber, active: true, type: 'CREDIT_CARD' }
           return Promise.resolve({ data: { enabled: true, links: linked ? [link] : [] } })
         }
-        if (url === billsUrl) return Promise.resolve({ data: empty ? { ...bills, bills: [] } : bills })
+        if (url === billsUrl) return Promise.resolve({ data: { ...bills, bills: empty ? [] : bills.bills, unassigned } })
         if (url === '/financial/credit-cards' && unsupported) {
           return Promise.resolve({ data: [{ id: 1, name: 'Cartão de outro emissor', statementClosingDay: 28, statementDueDay: 8 }] })
         }
@@ -834,6 +834,46 @@ describe('CreditCardReconciliationPage comparison views', () => {
       await user.click(screen.getByRole('checkbox', { name: /Compra sem identificação/ }))
       expect(screen.getByRole('button', { name: 'Iniciar provisória' })).toBeDisabled()
       expect(screen.getByText(/Esta referência já tem uma provisória/)).toBeVisible()
+    })
+
+    it('marca e desmarca só as compras elegíveis antes de iniciar a provisória', async () => {
+      const first = bills.unassigned[0]
+      const second = { ...first, key: 'b'.repeat(64), description: 'Café', amount: '7.90', status: 'POSTED' }
+      const assigned = { ...first, key: 'c'.repeat(64), description: 'Outra competência', assignedReference: '08/2026' }
+      const user = setup({ unassigned: [first, assigned, second, { ...first, key: '', description: 'Sem chave' }] })
+      await user.click(await screen.findByRole('button', { name: 'Consultar Open Finance' }))
+      await user.click(await screen.findByText('Sem fatura identificada (4)'))
+      const group = within(screen.getByRole('group', { name: 'Compras sem fatura identificada' }))
+      const firstBox = group.getByRole('checkbox', { name: /Compra sem identificação/ })
+      const secondBox = group.getByRole('checkbox', { name: /Café/ })
+      await user.click(firstBox)
+      await user.click(group.getByRole('button', { name: 'Marcar tudo' }))
+      expect(firstBox).toBeChecked()
+      expect(secondBox).toBeChecked()
+      expect(group.getByRole('checkbox', { name: /Outra competência/ })).not.toBeChecked()
+      expect(group.getByRole('checkbox', { name: /Sem chave/ })).not.toBeChecked()
+      expect(group.getByRole('status')).toHaveTextContent(/2 selecionados .*53,10/)
+      await user.click(group.getByRole('button', { name: 'Desmarcar tudo' }))
+      expect(firstBox).not.toBeChecked()
+      expect(secondBox).not.toBeChecked()
+      expect(group.getByRole('status')).toHaveTextContent(/0 selecionados .*0,00/)
+      expect(screen.getByRole('button', { name: 'Analisar fatura' })).toBeDisabled()
+      await user.click(group.getByRole('button', { name: 'Marcar tudo' }))
+      expect(api.post).not.toHaveBeenCalled()
+      await user.click(screen.getByRole('button', { name: 'Iniciar provisória' }))
+      expect(api.post).toHaveBeenCalledExactlyOnceWith('/financial/credit-cards/1/reconciliation/sessions', {
+        sourceType: 'OPEN_FINANCE', provisionalItemKeys: [first.key, second.key], targetReferenceYear: 2026, targetReferenceMonth: 9
+      })
+    })
+
+    it('desabilita a seleção em lote quando todas as compras pertencem a outra conciliação', async () => {
+      const assigned = { ...bills.unassigned[0], assignedReference: '08/2026' }
+      const user = setup({ unassigned: [assigned] })
+      await user.click(await screen.findByRole('button', { name: 'Consultar Open Finance' }))
+      await user.click(await screen.findByText('Sem fatura identificada (1)'))
+      const group = within(screen.getByRole('group', { name: 'Compras sem fatura identificada' }))
+      expect(group.getByRole('checkbox')).toBeDisabled()
+      expect(group.getByRole('button', { name: 'Marcar tudo' })).toBeDisabled()
     })
 
     it('separa a seleção provisória da definitiva e limpa a marcação ao consultar novamente', async () => {
@@ -2198,7 +2238,12 @@ describe('CreditCardReconciliationPage comparison views', () => {
       expect(next).not.toBeChecked()
       expect(dialog.getByRole('checkbox', { name: /Outra competência/ })).toBeDisabled()
       expect(dialog.queryByText('Compra da provisória atual')).not.toBeInTheDocument()
-      if (selected) await user.click(next)
+      const group = within(dialog.getByRole('group', { name: 'Compras sem fatura identificada' }))
+      await user.click(group.getByRole('button', { name: 'Marcar tudo' }))
+      expect(next).toBeChecked()
+      expect(group.getByRole('checkbox', { name: /Outra competência/ })).not.toBeChecked()
+      if (!selected) await user.click(group.getByRole('button', { name: 'Desmarcar tudo' }))
+      expect(next).toHaveProperty('checked', selected)
       expect(api.post).not.toHaveBeenCalled()
       await user.click(dialog.getByRole('button', { name: 'Comparar' }))
       const payload = { sourceType: 'OPEN_FINANCE', expectedRevision: 4, provisionalItemKeys: selected ? [movement.key] : [] }

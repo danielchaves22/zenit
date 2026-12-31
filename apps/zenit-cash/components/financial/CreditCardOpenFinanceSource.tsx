@@ -29,6 +29,10 @@ export interface OpenFinanceBills {
 
 const currency = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 
+function canSelectMovement(entry: NonNullable<OpenFinanceBills['unassigned']>[number]) {
+  return Boolean(entry.key) && !entry.assignedReference;
+}
+
 export async function getOpenFinanceBills(accountId: number, signal: AbortSignal) {
   const { data } = await api.get<OpenFinanceBills>(`${openFinanceAccountPath(accountId)}/bills`, { signal });
   return data;
@@ -43,20 +47,35 @@ export function UnassignedMovements({
   disabled?: boolean;
 }) {
   const chosen = new Set(selected);
+  const selectableKeys = entries.filter(canSelectMovement).map(entry => entry.key);
+  const allSelected = selectableKeys.length > 0 && selectableKeys.every(key => chosen.has(key));
   const subtotal = entries.reduce((sum, entry) => (
     chosen.has(entry.key) ? sum + Math.round(Number(entry.amount) * 100) : sum
   ), 0);
   return (
-    <>
+    <div role="group" aria-label="Compras sem fatura identificada">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
+        <Button
+          type="button"
+          variant="outline"
+          disabled={disabled || !selectableKeys.length}
+          onClick={() => onChange(allSelected ? [] : selectableKeys)}
+        >
+          {allSelected ? 'Desmarcar tudo' : 'Marcar tudo'}
+        </Button>
+        <span role="status" className="text-xs font-medium text-text">
+          {selected.length === 1 ? '1 selecionado' : `${selected.length} selecionados`} · {currency.format(subtotal / 100)}
+        </span>
+      </div>
       <ul aria-label="Lançamentos sem fatura" className="max-h-64 divide-y divide-border overflow-y-auto">
         {entries.map((entry, index) => (
           <li key={entry.key || index}>
-            <label className={`flex items-start gap-2 px-3 py-2 ${chosen.has(entry.key) ? 'bg-accent/10' : ''} ${disabled || entry.assignedReference ? 'cursor-default' : 'cursor-pointer hover:bg-elevated'}`}>
+            <label className={`flex items-start gap-2 px-3 py-2 ${chosen.has(entry.key) ? 'bg-accent/10' : ''} ${disabled || !canSelectMovement(entry) ? 'cursor-default' : 'cursor-pointer hover:bg-elevated'}`}>
               <input
                 type="checkbox"
                 className="mt-1 shrink-0 rounded border-border-strong text-accent focus:ring-accent"
                 checked={chosen.has(entry.key)}
-                disabled={disabled || !entry.key || Boolean(entry.assignedReference)}
+                disabled={disabled || !canSelectMovement(entry)}
                 onChange={event => onChange(event.target.checked
                   ? [...selected, entry.key] : selected.filter(key => key !== entry.key))}
               />
@@ -76,10 +95,7 @@ export function UnassignedMovements({
           </li>
         ))}
       </ul>
-      <div role="status" className="border-t border-border px-3 py-2 text-xs font-medium text-text">
-        {selected.length === 1 ? '1 selecionado' : `${selected.length} selecionados`} · {currency.format(subtotal / 100)}
-      </div>
-    </>
+    </div>
   );
 }
 

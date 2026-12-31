@@ -48,7 +48,7 @@ Quando uma despesa fixa já lançada tiver valor diferente do cobrado pelo banco
 ### Conciliar antes do fechamento
 
 1. Clique em **Consultar Open Finance** e abra **Sem fatura identificada**. A lista reúne compras dos últimos 60 dias que o banco ainda não associou a uma fatura. Podem ser de meses diferentes.
-2. Marque apenas as compras desejadas, confira a **Fatura no Cash** e clique em **Iniciar provisória**. A seleção inicia a conferência. Nenhuma compra é importada nessa etapa.
+2. Selecione as compras, confira a **Fatura no Cash** e clique em **Iniciar provisória**. Tanto aqui quanto em **Atualizar fatura**, use **Marcar tudo** para selecionar as compras disponíveis ou **Desmarcar tudo** para limpar a seleção. Compras em outra conciliação ficam de fora. Nenhuma compra é importada nessa etapa.
 3. Vincule, importe ou ignore os itens individualmente. O **Total parcial** soma os itens escolhidos. Qualquer lançamento que você importar já passa a fazer parte do Cash.
 4. Para incluir mais compras, use **Atualizar fatura**, mantenha **Continuar provisória** quando houver escolha, marque as novas compras e clique em **Comparar**. Confira a prévia antes de confirmar. Se uma compra deixar de aparecer na lista do banco, o Cash mantém a decisão e o valor no total parcial até a conferência definitiva.
 5. Quando o banco informar a fatura, clique em **Atualizar fatura** e escolha a definitiva do vencimento correto. Clique em **Comparar**, revise as mudanças e confirme em **Usar fatura definitiva**. As decisões válidas para compras que continuam iguais são mantidas. Resolva as pendências para liberar **Concluir**.

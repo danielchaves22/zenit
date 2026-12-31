@@ -7,7 +7,7 @@ audience: user
 visibility: public
 status: active
 owner: product
-last_reviewed: 2026-12-24
+last_reviewed: 2026-12-31
 summary: Use a conciliação para comparar extratos com os lançamentos do Cash e tratar diferenças.
 ---
 
@@ -110,7 +110,15 @@ confiabilidade. A nova versão substituirá a atual após a validação da trans
 
 Evite criar uma nova transação quando o movimento já estiver registrado. Descrição, data, conta e valor ajudam a conferir a correspondência.
 
-Ao registrar um lançamento para um único movimento, o Cash sugere a descrição do último lançamento que alguém importou ou vinculou explicitamente ao mesmo texto de extrato. Isso inclui as contas e os cartões que você pode consultar no espaço atual. Sem uma escolha anterior, o campo começa com o texto do extrato. Você pode editar o nome antes de salvar.
+## Como o histórico ajuda na conferência
+
+Ao sugerir um nome para uma despesa, o Cash consulta as contas e os cartões que você pode ver no espaço atual. Para cada descrição do banco, conta quantas vezes você ou outra pessoa confirmou cada nome no Cash. Cada despesa vinculada ou importada individualmente conta uma vez. Apenas ver uma sugestão ou marcar um item não conta como confirmação.
+
+Um nome ganha prioridade quando foi confirmado pelo menos duas vezes e representa dois terços ou mais das escolhas para aquele texto. Por exemplo, se **Estacionamento Catuaí** foi usado em 6 de 7 conciliações de **Indigo**, o Cash mostra essa frequência e de onde vieram as confirmações. Diferenças de acentuação, maiúsculas e separadores comuns são aceitas. Números de lojas diferentes continuam distintos.
+
+Na conta corrente, esse histórico pode mudar a ordem de despesas comparáveis. No cartão, pode destacar uma compra entre várias opções ou indicar uma compra com data diferente. Confira o valor, a data e o lançamento sugerido antes de vincular, inclusive na revisão em lote. O histórico não transfere despesas entre contas ou cartões.
+
+Sem um padrão consistente, o Cash mantém as sugestões da rotina, que podem incluir a última descrição confirmada. Você pode editar o nome e a categoria antes de salvar.
 
 ## Concluir o período
 

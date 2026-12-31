@@ -1,16 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/Button';
+import { BankMatchHistory } from './BankMatchConfidence';
 import { BankItem, BankTransaction, bankCurrency, bankDate, bankTotal } from '@/lib/bank-reconciliation';
 
 interface Props {
   items: BankItem[];
   transactions: BankTransaction[];
+  historyReason?: string;
   busy: boolean;
   error?: string;
   onClose: () => void;
   onConfirm: (settle: boolean, date: string, note: string) => void;
 }
-export default function BankMatchReview({ items, transactions, busy, error, onClose, onConfirm }: Props) {
+export default function BankMatchReview({ items, transactions, historyReason, busy, error, onClose, onConfirm }: Props) {
   const [settle, setSettle] = useState(false);
   const [date, setDate] = useState(items[0]?.date.slice(0, 10) || '');
   const [note, setNote] = useState('');
@@ -19,7 +21,7 @@ export default function BankMatchReview({ items, transactions, busy, error, onCl
   const sameDirection = items.every(i => Math.sign(Number(i.amount)) === Math.sign(bankTotal(items))) && transactions.every(t => Math.sign(Number(t.amount)) === Math.sign(bankTotal(items)));
   const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => { const previous = document.activeElement as HTMLElement; dialog.current?.focus(); return () => previous?.focus(); }, []);
-  return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onKeyDown={event => {
+  return <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4" onKeyDown={event => {
     if (event.key === 'Escape' && !busy) onClose();
     if (event.key === 'Tab') {
       const focusable = dialog.current?.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), textarea');
@@ -42,6 +44,7 @@ export default function BankMatchReview({ items, transactions, busy, error, onCl
         </div>)}
       </div>
       <p className={`my-4 font-semibold ${difference || !sameDirection ? 'text-tone-amber' : 'text-tone-emerald'}`}>Diferença: {bankCurrency(difference)}</p>
+      <BankMatchHistory reason={historyReason} />
       {!!difference && <p role="alert" className="mb-3 text-tone-amber">Resolva a diferença de valores antes de confirmar. Você pode editar o lançamento na tela de transações.</p>}
       {!sameDirection && <p role="alert" className="mb-3 text-tone-amber">Selecione movimentos e lançamentos da mesma direção.</p>}
       {pending && <div className="mb-4 space-y-3 rounded border border-tone-amber/25 bg-tone-amber-soft p-4">

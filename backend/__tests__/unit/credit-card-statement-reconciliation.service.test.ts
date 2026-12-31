@@ -978,6 +978,112 @@ describe('Credit card statement reconciliation service', () => {
       __private__.buildPreviewItems(parsed, transactions, new Map([[item.id, fallback]]), new Map(),
         new Map([[item.id, options]]))[0];
 
+    beforeEach(() => {
+      jest.spyOn(descriptionSuggestions, 'loadConfirmedExpenseHistory').mockResolvedValue(new Map());
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    describe('shared expense history in the viewer preview', () => {
+      const context = { companyId: 99, userId: 42 };
+      const evidence = {
+        description: 'Estacionamento Catuaí', count: 6, total: 7, categoryId: 7, categoryCount: 6, weight: 7,
+        reason: 'Descrição confirmada em 6 de 7 conciliações (contas e cartões).'
+      };
+      const source = 'Indigo';
+      const actual = [candidate(1, 'Livro'), candidate(2, 'ESTACIONAMENTO-CATUAI')];
+      const bankItem = (day: number) => {
+        const rows = actual.map(row => ({ ...row, date: new Date(2026, 5, day, 12) }));
+        return { ...preview([], rows), sourceDescription: source };
+      };
+
+      beforeEach(() => {
+        jest.mocked(descriptionSuggestions.loadConfirmedExpenseHistory).mockResolvedValue(new Map([[source, evidence]]));
+        jest.spyOn(descriptionSuggestions, 'loadReconciliationDescriptionSuggestions').mockResolvedValue(new Map());
+        jest.spyOn(descriptionSuggestions, 'loadExpenseCategoriesByDescription').mockResolvedValue(new Map());
+      });
+
+      it.each([[9, 'AMBIGUOUS_EXACT'], [10, 'DATE_DIVERGENCE']] as const)(
+        'prioritizes the unique historical name on day %d without changing %s or the underlying preview',
+        async (day, reason) => {
+          const raw = bankItem(day);
+          const [ranked] = await addReconciliationDescriptionSuggestions([raw], context);
+          expect(ranked).toMatchObject({
+            status: 'SIMILAR', reason, historySuggestedMatchKey: 'transaction:2',
+            matchHistoryReason: evidence.reason, descriptionHistoryReason: evidence.reason,
+            suggestedDescription: evidence.description
+          });
+          expect(ranked.matchedTransactions.map(tx => tx.id)).toEqual([2, 1]);
+          expect(raw.matchedTransactions.map(tx => tx.id)).toEqual([1, 2]);
+          expect(raw).not.toHaveProperty('descriptionHistoryReason');
+          expect(raw.historySuggestedMatchKey).toBeNull();
+          expect(descriptionSuggestions.loadReconciliationDescriptionSuggestions).not.toHaveBeenCalled();
+        }
+      );
+
+      it('looks up each expense label once, keeps the credit lookup separate and uses the most frequent category of the chosen name', async () => {
+        const debit = { ...preview([other]), sourceDescription: source };
+        const credit = { ...debit, id: 'credit', canImport: false, canImportAsCredit: true };
+        jest.mocked(descriptionSuggestions.loadReconciliationDescriptionSuggestions).mockResolvedValue(new Map([[source, 'Devolução']]));
+        jest.mocked(descriptionSuggestions.loadExpenseCategoriesByDescription).mockResolvedValue(new Map([[evidence.description, {
+          categoryId: 8, categoryName: 'Transporte', categoryColor: '#ABCDEF', categoryIcon: 'tag', descriptionFrequency: 9
+        }]]));
+        const [expense, refund] = await addReconciliationDescriptionSuggestions(
+          [debit, credit, { ...debit, id: 'duplicate' }], context);
+        expect(descriptionSuggestions.loadConfirmedExpenseHistory).toHaveBeenCalledTimes(1);
+        expect(descriptionSuggestions.loadConfirmedExpenseHistory).toHaveBeenCalledWith({ ...context, sourceDescriptions: [source] });
+        expect(descriptionSuggestions.loadExpenseCategoriesByDescription).toHaveBeenCalledWith({
+          ...context, descriptions: [evidence.description]
+        });
+        expect(expense).toMatchObject({
+          suggestedDescription: evidence.description, categorySuggestion: { categoryId: 8, descriptionFrequency: 9 }
+        });
+        expect(refund.suggestedDescription).toBe('Devolução');
+        expect(refund).not.toHaveProperty('descriptionHistoryReason');
+        expect(refund).not.toHaveProperty('matchHistoryReason');
+      });
+
+      it('does not reuse the category of a different local name when no category is available', async () => {
+        const debit = { ...preview([other]), sourceDescription: source };
+        const [expense] = await addReconciliationDescriptionSuggestions([debit], context);
+        expect(expense.suggestedDescription).toBe(evidence.description);
+        expect(expense.categorySuggestion.categoryId).toBeNull();
+      });
+
+      it('never promotes unavailable, disputed, ineligible, fixed, or financially divergent candidates', async () => {
+        const item = bankItem(10);
+        const [first, target] = item.matchedTransactions;
+        const unchanged = [
+          { ...item, matchedTransactions: [{ ...first, description: target.description }, target] },
+          { ...item, matchedTransactions: [first, { ...target, amount: '20.01' }] },
+          { ...item, matchedTransactions: [first, { ...target, installmentNumber: 2, totalInstallments: 3 }] },
+          { ...item, matchedTransactions: [first, { ...target, fixedTemplateId: 11 }] },
+          { ...item, reason: 'INVOICE_DIVERGENCE' as const },
+          { ...item, operationalMatchState: 'CLAIMED' as const },
+          { ...item, reason: 'EXACT' as const, status: 'OK' as const, matchedTransactions: [target] }
+        ];
+        for (const raw of unchanged) {
+          const [result] = await addReconciliationDescriptionSuggestions([raw], context);
+          expect(result.matchedTransactions).toEqual(raw.matchedTransactions);
+          expect(result.historySuggestedMatchKey).toBeNull();
+          expect(result).not.toHaveProperty('matchHistoryReason');
+        }
+        const [claimed] = await addReconciliationDescriptionSuggestions([item], context, new Set([first.matchKey]));
+        expect(claimed.historySuggestedMatchKey).toBeNull();
+        const competing = await addReconciliationDescriptionSuggestions([item, { ...item, id: 'other' }], context);
+        expect(competing.map(row => row.historySuggestedMatchKey)).toEqual([null, null]);
+      });
+
+      it('still uses the last confirmation on a history lookup failure and leaves the error free of financial data', async () => {
+        jest.mocked(descriptionSuggestions.loadConfirmedExpenseHistory).mockRejectedValue(new Error(source));
+        jest.mocked(descriptionSuggestions.loadReconciliationDescriptionSuggestions).mockResolvedValue(new Map([[source, 'Última escolha']]));
+        const log = jest.spyOn(logger, 'warn').mockImplementation(() => logger);
+        const [row] = await addReconciliationDescriptionSuggestions([bankItem(10)], context);
+        expect(row.suggestedDescription).toBe('Última escolha');
+        expect(row.historySuggestedMatchKey).toBeNull();
+        expect(JSON.stringify(log.mock.calls)).not.toContain(source);
+      });
+    });
+
     it('looks up unique expense names in one batch and keeps the existing categories when none match', async () => {
       const debit = preview([learned]);
       const credit = { ...debit, id: 'credit', sourceDescription: 'ESTORNO', canImport: false, canImportAsCredit: true };

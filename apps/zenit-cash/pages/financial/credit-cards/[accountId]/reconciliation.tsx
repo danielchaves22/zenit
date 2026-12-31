@@ -278,7 +278,9 @@ interface ReconciliationPreviewItem {
     lastConfirmedAt?: string | null;
   }>;
   historySuggestedMatchKey?: string | null;
+  matchHistoryReason?: string;
   suggestedDescription?: string | null;
+  descriptionHistoryReason?: string;
   categorySuggestion: {
     categoryId: number | null;
     categoryName: string | null;
@@ -1047,10 +1049,17 @@ function getProjectedFixedMatches(item: ReconciliationPreviewItem) {
   );
 }
 
-function HistoricalMatchLabel() {
+function historicalMatchTitle(item: ReconciliationPreviewItem) {
+  return item.matchHistoryReason ? 'Sugerido pelo histórico' : 'Sugerido por faturas anteriores';
+}
+
+function HistoricalMatchLabel({ item }: { item: ReconciliationPreviewItem }) {
+  if (item.matchHistoryReason) {
+    return <span className="mt-1 block break-words text-xs font-medium text-accent">{item.matchHistoryReason}</span>;
+  }
   return (
     <span className="rounded-full border border-accent/40 bg-accent/10 px-2 py-0.5 text-xs font-medium text-accent">
-      Sugerido por faturas anteriores
+      {historicalMatchTitle(item)}
     </span>
   );
 }
@@ -1338,13 +1347,24 @@ function getSystemTransactionDateLabel(transaction: ReconciliationInvoiceSystemT
 
 function initialItemDraft(item: ReconciliationPreviewItem): ReconciliationItemDraft {
   const option = item.historyOptions?.[0];
-  const categoryId = option && !item.categorySuggestion.descriptionFrequency
+  const categoryId = option && !item.categorySuggestion.descriptionFrequency && !item.descriptionHistoryReason
     ? option.categoryId
     : item.categorySuggestion.categoryId;
   return {
     description: item.suggestedDescription ?? option?.description ?? item.sourceDescription,
     categoryId: String(categoryId ?? '')
   };
+}
+
+function descriptionHint(item: ReconciliationPreviewItem, description: string) {
+  if (!item.suggestedDescription) return null;
+  if (item.descriptionHistoryReason) {
+    if (description !== item.suggestedDescription) return `Sugestão do histórico · ${item.suggestedDescription}`;
+    return item.descriptionHistoryReason === item.matchHistoryReason ? null : item.descriptionHistoryReason;
+  }
+  return description === item.suggestedDescription
+    ? 'Descrição sugerida pela última conciliação.'
+    : 'Descrição da última conciliação: ' + item.suggestedDescription;
 }
 
 interface ExpenseDraftEditorProps {
@@ -1373,6 +1393,7 @@ function ExpenseDraftEditor({
     option.description.localeCompare(options[0].description, 'pt-BR', { sensitivity: 'base' }) === 0
   ) ? options[0].description : null;
   const { categorySuggestion } = item;
+  const hint = descriptionHint(item, draft.description);
   const byFrequency = Boolean(categorySuggestion.descriptionFrequency);
   const sourceLabel = getSuggestionSourceLabel(categorySuggestion.source);
   const showReason = byFrequency
@@ -1396,13 +1417,7 @@ function ExpenseDraftEditor({
       )}
       <div id={fieldId} hidden={compact && !expanded}>
         {(!compact || expanded) && (<>
-          {item.suggestedDescription && (
-            <p className="mt-2 text-sm text-text-muted">
-              {draft.description === item.suggestedDescription
-                ? 'Descrição sugerida pela última conciliação.'
-                : 'Descrição da última conciliação: ' + item.suggestedDescription}
-            </p>
-          )}
+          {hint && <p className="mt-2 break-words text-sm text-text-muted">{hint}</p>}
           {options.length > 0 && (
             <fieldset className="my-3 min-w-0">
               <legend className="mb-2 text-sm font-medium text-text">
@@ -2441,7 +2456,7 @@ function CreditCardReconciliationSideBySide({
                         <div className="min-w-0">
                           <div className="font-medium text-text">{transaction.description}</div>
                           {focusedResolution === 'PENDING' && focusedItem?.historySuggestedMatchKey === transactionKey && (
-                            <HistoricalMatchLabel />
+                            <HistoricalMatchLabel item={focusedItem} />
                           )}
                           <div className="mt-1 text-sm text-text-muted">
                             {getSystemTransactionDateLabel(transaction)} • parcela{' '}
@@ -5292,7 +5307,7 @@ function CreditCardReconciliationPageInner() {
                                           {transaction.description}
                                         </div>
                                         {resolution === 'PENDING' && item.historySuggestedMatchKey === transaction.matchKey && (
-                                          <HistoricalMatchLabel />
+                                          <HistoricalMatchLabel item={item} />
                                         )}
                                         {transaction.fixedTemplateId && (
                                           <span className="rounded-full border border-sky-500/40 bg-tone-sky-soft px-2 py-0.5 text-[11px] font-medium text-tone-sky">
@@ -5352,6 +5367,9 @@ function CreditCardReconciliationPageInner() {
                                       <div className="font-medium text-text">
                                         {selectedSystemTransaction.description}
                                       </div>
+                                      {resolution === 'PENDING' && item.historySuggestedMatchKey === localSelectionKey && (
+                                        <HistoricalMatchLabel item={item} />
+                                      )}
                                       {isFixedInvoiceRow(selectedSystemTransaction) && (
                                         <span className="rounded-full border border-sky-500/40 bg-tone-sky-soft px-2 py-0.5 text-[11px] font-medium text-tone-sky">
                                           {selectedSystemTransaction.id == null ? 'Fixa projetada' : 'Fixa lançada'}
@@ -5449,7 +5467,7 @@ function CreditCardReconciliationPageInner() {
                                         key={transactionKey}
                                         value={transactionKey}
                                       >
-                                        {item.historySuggestedMatchKey === transactionKey && 'Sugerido por faturas anteriores · '}
+                                        {item.historySuggestedMatchKey === transactionKey && `${historicalMatchTitle(item)} · `}
                                         {isFixedInvoiceRow(transaction) && (transaction.id == null ? 'Fixa projetada · ' : 'Fixa lançada · ')}
                                         {`${transaction.description} • ${formatCurrency(
                                           transaction.amount

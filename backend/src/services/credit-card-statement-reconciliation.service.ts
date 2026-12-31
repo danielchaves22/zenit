@@ -19,8 +19,11 @@ import {
   type CreditCardDescriptionHistoryOption
 } from './credit-card-reconciliation-history.service';
 import {
+  type ConfirmedExpenseHistory,
+  loadConfirmedExpenseHistory,
   loadExpenseCategoriesByDescription,
-  loadReconciliationDescriptionSuggestions
+  loadReconciliationDescriptionSuggestions,
+  sameHistoryDescription
 } from './reconciliation-description-suggestion.service';
 import { logger } from '../utils/logger';
 import { parseDecimal } from '../utils/money';
@@ -177,7 +180,9 @@ export type ReconciliationPreviewItem = {
   categorySuggestion: CreditCardReconciliationCategorySuggestion;
   historyOptions?: CreditCardDescriptionHistoryOption[];
   historySuggestedMatchKey?: string | null;
+  matchHistoryReason?: string;
   suggestedDescription?: string | null;
+  descriptionHistoryReason?: string;
   matchedTransactions: Array<{
     matchKey: string;
     matchSource: 'TRANSACTION' | 'PROJECTED_FIXED';
@@ -2644,6 +2649,20 @@ function buildImportedStatementInvoiceReference(
   };
 }
 
+function emptyCategorySuggestion(): CreditCardReconciliationCategorySuggestion {
+  return {
+    categoryId: null, categoryName: null, categoryColor: null, categoryIcon: null, source: null, reason: null
+  };
+}
+
+function previewMatchUsage(items: ReconciliationPreviewItem[]) {
+  const usage = new Map<string, number>();
+  for (const item of items) {
+    for (const { matchKey } of item.matchedTransactions) usage.set(matchKey, (usage.get(matchKey) ?? 0) + 1);
+  }
+  return usage;
+}
+
 function buildPreviewItems(
   statement: ParsedStatement,
   candidates: ExistingTransactionCandidate[],
@@ -2687,9 +2706,7 @@ function buildPreviewItems(
           normalizeCreditCardHistoryDescription(candidate.description) ===
             normalizeCreditCardHistoryDescription(preferredOption.description))
       : [];
-    const emptySuggestion: CreditCardReconciliationCategorySuggestion = {
-      categoryId: null, categoryName: null, categoryColor: null, categoryIcon: null, source: null, reason: null
-    };
+    const emptySuggestion = emptyCategorySuggestion();
     let categorySuggestion = categorySuggestions.get(item.id) || emptySuggestion;
     if (preferredOption && item.canImport) {
       categorySuggestion = {
@@ -2728,12 +2745,7 @@ function buildPreviewItems(
     };
   });
   if (items.some(item => item.historySuggestedMatchKey)) {
-    const usage = new Map<string, number>();
-    for (const item of items) {
-      for (const match of item.matchedTransactions) {
-        usage.set(match.matchKey, (usage.get(match.matchKey) || 0) + 1);
-      }
-    }
+    const usage = previewMatchUsage(items);
     for (const item of items) {
       const key = item.historySuggestedMatchKey;
       if (!key) continue;
@@ -3056,42 +3068,85 @@ function normalizeCreatedTransactions(
   return Array.isArray(transaction) ? transaction : [transaction];
 }
 
+// Rank only candidates that the card rules have already admitted. In particular, a
+// frequently used name must never promote a fuzzy match to EXACT or change a fixed bill.
+function sharedHistoryMatch(
+  item: ReconciliationPreviewItem,
+  history: ConfirmedExpenseHistory,
+  usage: ReadonlyMap<string, number>,
+  availableMatchKeys?: ReadonlySet<string>
+) {
+  if (item.status !== 'SIMILAR' || item.operationalMatchState || item.openFinance?.unavailable ||
+      (item.reason !== 'AMBIGUOUS_EXACT' && item.reason !== 'DATE_DIVERGENCE') ||
+      item.matchedTransactions.some(match => match.fixedTemplateId || match.matchSource !== 'TRANSACTION')) return;
+
+  const matches = item.matchedTransactions.filter(match => sameHistoryDescription(match.description, history.description));
+  if (matches.length !== 1) return;
+  const [target] = matches;
+  if (target.id === null || usage.get(target.matchKey) !== 1 ||
+      (availableMatchKeys && !availableMatchKeys.has(target.matchKey)) ||
+      !parseDecimal(target.amount).equals(item.amount) ||
+      (target.installmentNumber ?? 1) !== (item.installmentNumber ?? 1) ||
+      (target.totalInstallments ?? 1) !== (item.totalInstallments ?? 1)) return;
+  return {
+    historySuggestedMatchKey: target.matchKey,
+    matchHistoryReason: history.reason,
+    matchedTransactions: [target, ...item.matchedTransactions.filter(match => match !== target)]
+  };
+}
+
 export async function addReconciliationDescriptionSuggestions(
   items: ReconciliationPreviewItem[],
-  context: { companyId: number; userId: number; existingTx?: Prisma.TransactionClient }
+  context: { companyId: number; userId: number; existingTx?: Prisma.TransactionClient },
+  availableMatchKeys?: ReadonlySet<string>
 ): Promise<ReconciliationPreviewItem[]> {
-  const sourceDescriptions = [...new Set(items
-    .filter(item => item.canImport || item.canImportAsCredit)
-    .map(item => item.sourceDescription))];
+  const expenseSources = [...new Set(items.filter(item => item.canImport).map(item => item.sourceDescription))];
+  let history = new Map<string, ConfirmedExpenseHistory>();
   let descriptions = new Map<string, string>();
   let categories: Awaited<ReturnType<typeof loadExpenseCategoriesByDescription>> = new Map();
-  const expenseName = (item: ReconciliationPreviewItem) =>
-    item.canImport ? descriptions.get(item.sourceDescription) ?? item.historyOptions?.[0]?.description : undefined;
-  if (sourceDescriptions.length) {
+  const warn = (error: unknown) => logger.warn('Histórico de sugestões indisponível na conciliação de cartão', {
+    errorType: error instanceof Error ? error.name : 'UnknownError'
+  });
+  if (expenseSources.length) {
     try {
-      descriptions = await loadReconciliationDescriptionSuggestions({ ...context, sourceDescriptions });
-      const names = [...new Set(items.map(expenseName).filter((name): name is string => !!name?.trim()))];
-      if (names.length) categories = await loadExpenseCategoriesByDescription({ ...context, descriptions: names });
+      history = await loadConfirmedExpenseHistory({ ...context, sourceDescriptions: expenseSources });
     } catch (error) {
-      logger.warn('Histórico de sugestões indisponível na conciliação de cartão', {
-        errorType: error instanceof Error ? error.name : 'UnknownError'
-      });
+      warn(error);
     }
   }
+  // Preserve the previous last-confirmation lookup for sparse history and credits.
+  const sourceDescriptions = [...new Set(items
+    .filter(item => item.canImportAsCredit || (item.canImport && !history.has(item.sourceDescription)))
+    .map(item => item.sourceDescription))];
+  const shared = (item: ReconciliationPreviewItem) => item.canImport ? history.get(item.sourceDescription) : undefined;
+  const expenseName = (item: ReconciliationPreviewItem) =>
+    item.canImport ? shared(item)?.description ?? descriptions.get(item.sourceDescription) ?? item.historyOptions?.[0]?.description : undefined;
+  try {
+    if (sourceDescriptions.length) descriptions = await loadReconciliationDescriptionSuggestions({ ...context, sourceDescriptions });
+    const names = [...new Set(items.map(expenseName).filter((name): name is string => !!name?.trim()))];
+    if (names.length) categories = await loadExpenseCategoriesByDescription({ ...context, descriptions: names });
+  } catch (error) {
+    warn(error);
+  }
 
+  const usage = history.size ? previewMatchUsage(items) : new Map<string, number>();
   return items.map(item => {
+    const evidence = shared(item);
     const category = categories.get(expenseName(item) ?? '');
     const count = category?.descriptionFrequency;
+    const differentLocalName = evidence && item.categorySuggestion.fromConfirmedHistory &&
+      !sameHistoryDescription(item.historyOptions?.[0]?.description ?? '', evidence.description);
     return {
       ...item,
+      ...(evidence && { descriptionHistoryReason: evidence.reason, ...sharedHistoryMatch(item, evidence, usage, availableMatchKeys) }),
       suggestedDescription: item.canImport || item.canImportAsCredit
-        ? descriptions.get(item.sourceDescription) ?? null
+        ? evidence?.description ?? descriptions.get(item.sourceDescription) ?? null
         : null,
       categorySuggestion: category ? {
         ...category,
         source: 'HISTORY' as const,
         reason: `Categoria usada em ${count} ${count === 1 ? 'lançamento' : 'lançamentos'} com esta descrição.`
-      } : item.categorySuggestion
+      } : differentLocalName ? emptyCategorySuggestion() : item.categorySuggestion
     };
   });
 }

@@ -903,9 +903,10 @@ describe('CreditCardReconciliationPage comparison views', () => {
       const user = setup()
       const description = 'Estacionamento da Praça'
       const reason = 'Categoria usada em 6 lançamentos com esta descrição.'
+      const descriptionHistoryReason = 'Descrição confirmada em 6 de 7 conciliações (contas e cartões).'
       const pendingItem = {
         ...previewItems[5], sourceDescription: 'Garagem Central', openFinance: { category: 'Parking' },
-        suggestedDescription: description,
+        suggestedDescription: description, descriptionHistoryReason,
         historyOptions: local ? [{ description, categoryId: category.id, categoryName: category.name, count: 1 }] : [],
         categorySuggestion: {
           ...previewItems[5].categorySuggestion, categoryId: frequent.id, categoryName: frequent.name,
@@ -923,6 +924,8 @@ describe('CreditCardReconciliationPage comparison views', () => {
       const name = pending.getByRole('textbox', { name: 'Descrição a lançar' })
       expect(name).toHaveValue(description)
       expect(field).toHaveValue('8')
+      expect(pending.getByText(descriptionHistoryReason)).toBeVisible()
+      expect(pending.queryByText(/última conciliação/i)).not.toBeInTheDocument()
       expect(pending.getByText(reason)).toBeVisible()
       expect(pending.queryByText(/Sugestão inicial/)).not.toBeInTheDocument()
       expect(pending.getByRole('checkbox')).not.toBeChecked()
@@ -1212,19 +1215,24 @@ describe('CreditCardReconciliationPage comparison views', () => {
     expect(batch).toBeDisabled()
   })
 
-  it('destaca a contraparte histórica nas duas vistas e mantém a confirmação manual', async () => {
+  it.each([false, true])('destaca a contraparte histórica nas duas vistas e mantém a confirmação manual (histórico compartilhado %s)', async shared => {
+    const reason = 'Descrição confirmada em 6 de 7 conciliações (contas e cartões).'
+    const label = shared ? reason : 'Sugerido por faturas anteriores'
+    const prefix = shared ? 'Sugerido pelo histórico' : label
     const sourcePreview = {
       ...preview,
       items: preview.items.map(item => item.id === 'bank-ambiguous-a'
-        ? { ...item, historySuggestedMatchKey: 'transaction:505' }
+        ? { ...item, historySuggestedMatchKey: 'transaction:505', ...(shared && {
+            suggestedDescription: 'Assinatura alternativa no Zenit', matchHistoryReason: reason, descriptionHistoryReason: reason
+          }) }
         : item)
     }
     vi.mocked(api.post).mockResolvedValueOnce({ data: buildWorkspace({ sourcePreview }) })
     const user = await renderAnalyzedPage()
     const detailed = within(screen.getByText('Assinatura ambigua A no arquivo').closest('section')!)
-    expect(detailed.getByText('Sugerido por faturas anteriores').parentElement)
+    expect(detailed.getByText(label).parentElement)
       .toHaveTextContent('Assinatura alternativa no Zenit')
-    const candidate = detailed.getByRole('option', { name: /Sugerido por faturas anteriores · Assinatura alternativa/ })
+    const candidate = detailed.getByRole('option', { name: new RegExp(prefix + ' · Assinatura alternativa') })
     expect(candidate.closest('select')).toHaveValue('')
     expect(detailed.getByText('Assinatura ambigua no Zenit', { exact: true })).toBeVisible()
 
@@ -1233,7 +1241,7 @@ describe('CreditCardReconciliationPage comparison views', () => {
     const zenitRegion = screen.getByRole('region', { name: 'Lançamentos da fatura no Zenit' })
     await user.click(getFileSelectionButton(fileRegion, 'bank-ambiguous-a', /Assinatura ambigua A/))
     const suggestedRow = within(getZenitItem(zenitRegion, 'transaction:505'))
-    expect(suggestedRow.getByText('Sugerido por faturas anteriores')).toBeVisible()
+    expect(suggestedRow.getByText(label)).toBeVisible()
     expect(suggestedRow.getByRole('button')).toHaveAttribute('aria-pressed', 'false')
     expect(api.post).toHaveBeenCalledTimes(1)
   })

@@ -67,12 +67,17 @@ describe('Guided reconciliation transition', () => {
     expect(screen.getByRole('region', { name: 'Diagnóstico financeiro' })).toHaveTextContent('R$ 5,00');
   });
   it('reviews before confirming, advances the queue and exposes the same link in the classic view', async () => {
+    const historyReason = 'Descrição confirmada em 6 de 7 conciliações (contas e cartões).';
+    result = i => ({ itemId: i.id, candidates: [{ ...candidate(i), historyReason: i.id === 1 ? historyReason : undefined }], assessment: 'CANDIDATES', diagnosis: 'READY', searchWindowDays: 7 });
     const view = await open();
+    expect(screen.getByText(historyReason)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Conferir e confirmar' }));
+    expect(within(screen.getByRole('dialog')).getByText(historyReason)).toBeVisible();
     expect(vi.mocked(api.post).mock.calls.some(([url]) => String(url).endsWith('/confirm'))).toBe(false);
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirmar vínculo' }));
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Conferir Movimento 1' })).not.toBeInTheDocument());
     expect(await screen.findByText('Cash 2')).toBeInTheDocument();
+    expect(screen.queryByText(historyReason)).not.toBeInTheDocument();
     view.unmount();
     render(<Classic accountId={1} month="2026-08" onMonthChange={vi.fn()} />);
     expect(await screen.findByRole('button', { name: 'Conciliado' })).toBeInTheDocument();

@@ -25,6 +25,7 @@ export interface BankCandidate {
   difference: string;
   score: number;
   reason: string;
+  historyReason?: string;
   source: 'RULE' | 'HISTORY' | 'AI';
   model?: string;
   confidence?: { level: 'HIGH' | 'MEDIUM_HIGH' | 'MEDIUM_LOW' | 'LOW'; reasons: string[] };

@@ -89,7 +89,10 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
   const fromOpenFinance = !!createItemId && !!selected[0]?.openFinance;
   const suggestedCategory = createSuggestion?.suggestedCategoryId && !transfer
     ? orderCategoriesForSelect(availableCreateCategories).find(row => row.category.id === createSuggestion.suggestedCategoryId) : null;
-  const suggestedText = fromOpenFinance && createSuggestion?.suggestedDescription?.slice(0, 255);
+  const historyReason = !transfer ? createSuggestion?.historyReason : undefined;
+  const suggestedText = fromOpenFinance && !(transfer && createSuggestion?.historyReason) && createSuggestion?.suggestedDescription?.slice(0, 255);
+  const canApplyDescription = suggestedText && suggestedText !== description;
+  const canApplyCategory = suggestedCategory && categoryId !== String(suggestedCategory.category.id);
   useEffect(() => {
     if (createItemId === null) return;
     const abort = new AbortController();
@@ -403,16 +406,19 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
             </div>
             <AutocompleteInput id="bank-reconciliation-description" required autoFocus maxLength={255} value={description} disabled={busy} onChange={editCreateDescription} onSuggestionSelect={handleCreateSuggestionSelect} fetchSuggestions={fetchCreateDescriptionSuggestions} placeholder="Descrição do lançamento" minLength={3} maxSuggestions={10} />
           </div>
-          {((suggestedText && suggestedText !== description) || (suggestedCategory && categoryId !== String(suggestedCategory.category.id))) &&
+          {(canApplyDescription || canApplyCategory) ?
             <div className="rounded-lg border border-tone-blue/25 bg-tone-blue-soft p-3 text-sm">
-              <p className="font-medium">Sugestões do histórico do Cash{createSuggestion?.suggestionCount ? ` · ${createSuggestion.suggestionCount} ${createSuggestion.suggestionCount === 1 ? 'confirmação' : 'confirmações'}` : ''}</p>
+              <p className="font-medium">Sugestões do histórico do Cash{!historyReason && createSuggestion?.suggestionCount ? ` · ${createSuggestion.suggestionCount} ${createSuggestion.suggestionCount === 1 ? 'confirmação' : 'confirmações'}` : ''}</p>
+              {historyReason && <p className="mt-1 break-words text-xs text-text-muted">{historyReason}</p>}
               <div className="mt-2 flex flex-wrap gap-2">
-                {suggestedText && suggestedText !== description && <Button type="button" variant="outline" disabled={busy} onClick={() => editCreateDescription(suggestedText)}>
+                {canApplyDescription && <Button type="button" variant="outline" disabled={busy} onClick={() => editCreateDescription(suggestedText)}>
                   <span className="min-w-0 break-words text-left">Usar descrição · {suggestedText}</span></Button>}
-                {suggestedCategory && categoryId !== String(suggestedCategory.category.id) && <Button type="button" variant="outline" disabled={busy} onClick={() => setCategoryId(String(suggestedCategory.category.id))}>
+                {canApplyCategory && <Button type="button" variant="outline" disabled={busy} onClick={() => setCategoryId(String(suggestedCategory.category.id))}>
                   <span className="min-w-0 break-words text-left">Usar categoria · {[...suggestedCategory.lineage, suggestedCategory.category.name].join(' / ')}</span></Button>}
               </div>
-            </div>}
+            </div>
+            : historyReason && description === createSuggestion?.suggestedDescription &&
+              <p className="break-words text-xs text-text-muted">{historyReason}</p>}
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={transfer} disabled={busy} onChange={e => { setTransfer(e.target.checked); if (e.target.checked) setCategoryId(''); else setTransferAccountId(''); }} /> É uma transferência entre minhas contas</label>
           <div className="grid items-end gap-4 md:grid-cols-[minmax(12rem,0.7fr)_minmax(16rem,1.3fr)] lg:grid-cols-[minmax(12rem,0.55fr)_minmax(18rem,1.45fr)_auto]">
             <label className="text-sm font-medium text-text-muted">Data de liquidação *<input required type="date" value={createDate} disabled={busy} onChange={e => setCreateDate(e.target.value)} className={`${fieldClass} mt-1 block min-h-10 w-full`} /></label>
@@ -529,7 +535,7 @@ export default function BankReconciliationSession({ accountId, month, onMonthCha
       </div>}
     </>}
     {!data && loading && <p role="status" className="py-16 text-center">Carregando conciliação…</p>}
-    {review && <BankMatchReview items={review.items} transactions={review.transactions} busy={busy} error={reviewError} onClose={() => { if (!busy) setReview(null); }} onConfirm={(settle, date, note) => void confirmReview(settle, date, note)} />}
+    {review && <BankMatchReview items={review.items} transactions={review.transactions} historyReason={review.candidate?.historyReason} busy={busy} error={reviewError} onClose={() => { if (!busy) setReview(null); }} onConfirm={(settle, date, note) => void confirmReview(settle, date, note)} />}
     {batchReview && <BankBatchReview snapshot={batchReview} busy={busy} error={batchError} onClose={() => { if (!busy) setBatchReview(null); }} onConfirm={() => void confirmBatch()} />}
     {resetOpen && <ConfirmationModal isOpen title="Reiniciar conciliação deste mês?" message={`Serão apagados os vínculos, o histórico e os movimentos importados de ${month.split('-').reverse().join('/')} da conta ${data?.account.name}. Os arquivos sem uso em outros meses também serão removidos. Os lançamentos financeiros serão mantidos. Esta limpeza não pode ser desfeita; você poderá importar outro extrato.`}
       confirmText="Apagar e reiniciar" loading={busy} onClose={() => { if (!busy) setResetOpen(false); }} onConfirm={async () => {

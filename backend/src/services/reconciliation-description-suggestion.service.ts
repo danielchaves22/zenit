@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
+import { normalizeCreditCardHistoryDescription } from './credit-card-reconciliation-history.service';
 
 interface DescriptionSuggestionRequest {
   companyId: number;
@@ -26,18 +27,16 @@ function visibleAccounts(companyId: number, userId: number) {
   `;
 }
 
-/** Return the description of the last explicitly reconciled transaction visible to this user. */
-export async function loadReconciliationDescriptionSuggestions({
-  companyId, userId, sourceDescriptions, existingTx
-}: DescriptionSuggestionRequest): Promise<Map<string, string>> {
-  const descriptions = [...new Set(sourceDescriptions.filter(text => text.trim()))];
-  if (!descriptions.length) return new Map();
-  const rows = await (existingTx ?? prisma).$queryRaw<Array<{ source: string; description: string }>>`
+// Both the last-choice fallback and the cross-account preference use the same live
+// permission checks and the same proof of an explicit one-to-one reconciliation.
+function visibleDecisions(companyId: number, userId: number, descriptions: string[]) {
+  return Prisma.sql`
     WITH requested AS (
       SELECT source, cash_reconciliation_description_hash(source) AS hash
       FROM unnest(${descriptions}::text[]) AS inputs(source)
     ), visible_accounts AS (${visibleAccounts(companyId, userId)}), evidence AS (
-      SELECT h."sourceHash" AS hash, h."confirmedAt" AS decided, h."transactionId"
+      SELECT h."sourceHash" AS hash, h."confirmedAt" AS decided, h."transactionId",
+             true AS card, h."accountId", h.kind NOT IN ('LEGACY_IMPORT', 'PAYMENT', 'BALANCE') AS expense
       FROM "CreditCardDescriptionHistory" h
       JOIN visible_accounts a ON a.id = h."accountId"
       JOIN "FinancialTransaction" t ON t.id = h."transactionId"
@@ -49,7 +48,8 @@ export async function loadReconciliationDescriptionSuggestions({
 
       UNION ALL
 
-      SELECT cash_reconciliation_description_hash(i.description), g."createdAt", link."transactionId"
+      SELECT cash_reconciliation_description_hash(i.description), g."createdAt", link."transactionId",
+             false, i."accountId", i.amount < 0
       FROM "BankStatementItem" i
       JOIN visible_accounts a ON a.id = i."accountId"
       JOIN "BankReconciliationGroup" g ON g.id = i."activeGroupId" AND g.status = 'CONFIRMED'
@@ -60,20 +60,100 @@ export async function loadReconciliationDescriptionSuggestions({
         AND cash_reconciliation_description_hash(i.description) IN (SELECT hash FROM requested)
         AND NOT EXISTS (SELECT FROM "BankReconciliationGroupItem" other WHERE other."groupId" = g.id AND other."itemId" <> i.id)
         AND NOT EXISTS (SELECT FROM "BankReconciliationTransaction" other WHERE other."groupId" = g.id AND other.id <> link.id)
-    ), latest AS (
-      SELECT DISTINCT ON (ev.hash) ev.hash, btrim(t.description) AS description
+    ), decisions AS (
+      SELECT ev.*, btrim(t.description) AS description, t.type, t.status, t."categoryId",
+             t."fromAccountId", t."creditCardCreditKind"
       FROM evidence ev
       JOIN "FinancialTransaction" t ON t.id = ev."transactionId" AND t."companyId" = ${companyId}
       WHERE t."entryKind" = 'NORMAL' AND t."archivedAt" IS NULL AND t.status <> 'CANCELED'
         AND NOT t."isExternalCreditCardSettlement" AND btrim(t.description) <> ''
         AND (t."fromAccountId" IS NULL OR t."fromAccountId" IN (SELECT id FROM visible_accounts))
         AND (t."toAccountId" IS NULL OR t."toAccountId" IN (SELECT id FROM visible_accounts))
+    )`;
+}
+
+/** Return the description of the last explicitly reconciled transaction visible to this user. */
+export async function loadReconciliationDescriptionSuggestions({
+  companyId, userId, sourceDescriptions, existingTx
+}: DescriptionSuggestionRequest): Promise<Map<string, string>> {
+  const descriptions = [...new Set(sourceDescriptions.filter(text => text.trim()))];
+  if (!descriptions.length) return new Map();
+  const rows = await (existingTx ?? prisma).$queryRaw<Array<{ source: string; description: string }>>`
+    ${visibleDecisions(companyId, userId, descriptions)}, latest AS (
+      SELECT DISTINCT ON (hash) hash, description FROM decisions
       -- An undated legacy decision can fill a gap but cannot supersede a known confirmation.
-      ORDER BY ev.hash, ev.decided DESC NULLS LAST, t.id DESC
+      ORDER BY hash, decided DESC NULLS LAST, "transactionId" DESC
     )
     SELECT requested.source, latest.description FROM requested JOIN latest USING (hash)
   `;
   return new Map(rows.map(row => [row.source, row.description]));
+}
+
+export interface ConfirmedExpenseHistory {
+  description: string;
+  count: number;
+  total: number;
+  categoryId: number | null;
+  categoryCount: number;
+  reason: string;
+  weight: number;
+}
+
+// The same normalization as cash_reconciliation_description_hash. Do not erase store
+// numbers, merge words or infer equivalence from a merchant substring.
+export function sameHistoryDescription(left: string, right: string) {
+  const name = normalizeCreditCardHistoryDescription(left);
+  return name.length > 0 && name === normalizeCreditCardHistoryDescription(right);
+}
+
+type HistoryRow = Omit<ConfirmedExpenseHistory, 'reason' | 'weight'> & { source: string; cards: number };
+
+/** One vote per actual confirmed expense. Never use unconfirmed suggestions as examples. */
+export async function loadConfirmedExpenseHistory({
+  companyId, userId, sourceDescriptions, existingTx
+}: DescriptionSuggestionRequest): Promise<Map<string, ConfirmedExpenseHistory>> {
+  const descriptions = [...new Set(sourceDescriptions.filter(text => text.trim()))];
+  const result = new Map<string, ConfirmedExpenseHistory>();
+  if (!descriptions.length) return result;
+  const rows = await (existingTx ?? prisma).$queryRaw<HistoryRow[]>`
+    ${visibleDecisions(companyId, userId, descriptions)}, expenses AS (
+      SELECT DISTINCT ON (hash, "transactionId") hash, "transactionId", description,
+             cash_reconciliation_description_hash(description) AS name, card, decided, "categoryId"
+      FROM decisions
+      WHERE expense AND "fromAccountId" = "accountId" AND type = 'EXPENSE' AND decided IS NOT NULL
+        AND (card OR status = 'COMPLETED') AND "creditCardCreditKind" IS NULL
+      ORDER BY hash, "transactionId", decided DESC
+    ), votes AS (
+      SELECT *, count(*) OVER (PARTITION BY hash)::int AS total,
+             count(*) OVER (PARTITION BY hash, name)::int AS uses,
+             count(*) FILTER (WHERE card) OVER (PARTITION BY hash, name)::int AS cards,
+             count(*) OVER (PARTITION BY hash, name, "categoryId")::int AS votes
+      FROM expenses
+    ), preferred AS (
+      SELECT DISTINCT ON (hash) hash, description, total, uses, cards,
+             max("categoryId") FILTER (WHERE votes * 2 > uses) OVER (PARTITION BY hash) AS category,
+             max(votes) FILTER (WHERE votes * 2 > uses AND "categoryId" IS NOT NULL) OVER (PARTITION BY hash) AS frequency
+      FROM votes
+      WHERE name IS NOT NULL AND uses >= 2 AND uses * 3 >= total * 2
+      ORDER BY hash, decided DESC, "transactionId" DESC
+    )
+    SELECT r.source, p.description, p.uses AS count, p.total, p.cards, c.id AS "categoryId",
+           CASE WHEN c.id IS NOT NULL THEN p.frequency ELSE 0 END AS "categoryCount"
+    FROM requested r JOIN preferred p USING (hash)
+    LEFT JOIN "FinancialCategory" c ON c.id = p.category AND c."companyId" = ${companyId} AND c.type = 'EXPENSE'
+  `;
+  for (const { source, cards, ...choice } of rows) {
+    const { count, total } = choice;
+    const origins = cards === 0 ? 'contas' : cards === count ? 'cartões' : 'contas e cartões';
+    // Two extra observations in the denominator temper small samples. Ranking only,
+    // separate from the confidence and confirmation rules of each reconciliation.
+    const weight = Math.round(10 * count / (total + 2));
+    result.set(source, {
+      ...choice, weight,
+      reason: `Descrição confirmada em ${count} de ${total} conciliações (${origins}).`
+    });
+  }
+  return result;
 }
 
 type ExpenseCategoryFrequency = {

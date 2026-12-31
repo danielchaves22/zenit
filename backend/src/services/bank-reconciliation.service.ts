@@ -10,7 +10,11 @@ import { buildOperationalTransactionWhere } from '../utils/financial-transaction
 import { BankMatchingStrategy, GUIDED_BANK_RULE_VERSION, diagnoseBankCandidates, guidedBankCandidates, refineGuidedBankCandidates } from './bank-reconciliation-guided';
 import { bankReconciliationDiagnostics } from './bank-reconciliation-diagnostics';
 import { activeLink } from './open-finance-access';
-import { loadReconciliationDescriptionSuggestions, openFinanceSuggestion } from './reconciliation-description-suggestion.service';
+import { logger } from '../utils/logger';
+import {
+  type ConfirmedExpenseHistory, loadConfirmedExpenseHistory, loadReconciliationDescriptionSuggestions,
+  openFinanceSuggestion, sameHistoryDescription
+} from './reconciliation-description-suggestion.service';
 
 type Db = Prisma.TransactionClient;
 export interface BankContext { accountId: number; companyId: number; userId: number; role: string }
@@ -32,6 +36,50 @@ const transactionSelect = {
 const sourceInclude = { openFinance: { select: { descriptionRaw: true, category: true, merchant: true } } } as const;
 const importSelect = { id: true, fileName: true, bank: true, format: true, bankAccount: true, metadata: true, createdAt: true } satisfies Prisma.BankStatementImportSelect;
 const json = (value: unknown) => JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+
+async function sharedExpenseHistory(context: BankContext, groups: BankStatementItem[][]) {
+  const sourceDescriptions = [...new Set(groups.filter(group => group.length === 1 && cents(group[0].amount) < 0)
+    .map(group => group[0].description))];
+  if (!sourceDescriptions.length) return new Map<string, ConfirmedExpenseHistory>();
+  try {
+    return await loadConfirmedExpenseHistory({ companyId: context.companyId, userId: context.userId, sourceDescriptions });
+  } catch {
+    logger.warn('Histórico compartilhado indisponível na conciliação bancária.');
+    return new Map<string, ConfirmedExpenseHistory>();
+  }
+}
+
+function individualExpense(candidate: BankCandidate) {
+  return candidate.items.length === 1 && candidate.transactions.length === 1 &&
+    candidate.transactions[0].type === 'EXPENSE' && cents(candidate.difference) === 0;
+}
+
+// Only reorder comparable suggestions already admitted by the bank engine. In particular,
+// keep same-day matches, settlement requirements and any explicit AI choice in their own positions.
+function prioritizeExpenseHistory(candidates: BankCandidate[], history?: ConfirmedExpenseHistory) {
+  if (!history) return candidates;
+  const ranked: BankCandidate[] = [];
+  for (const candidate of candidates) {
+    const transaction = candidate.transactions[0];
+    if (!individualExpense(candidate) || !sameHistoryDescription(transaction.description, history.description)) {
+      ranked.push(candidate);
+      continue;
+    }
+    const sameDay = transaction.date === candidate.items[0].date;
+    let position = ranked.length;
+    while (position > 0 && candidate.source !== 'AI') {
+      const previous = ranked[position - 1];
+      if (!individualExpense(previous) || previous.source !== candidate.source || previous.historyReason ||
+          previous.confidence?.level !== candidate.confidence?.level ||
+          previous.transactions[0].status !== transaction.status ||
+          (previous.transactions[0].date === previous.items[0].date) !== sameDay ||
+          previous.score >= candidate.score + history.weight) break;
+      position--;
+    }
+    ranked.splice(position, 0, { ...candidate, historyReason: history.reason });
+  }
+  return ranked;
+}
 
 export function monthRange(month: string) {
   if (!/^(20\d{2}|21\d{2}|2200)-(0[1-9]|1[0-2])$/.test(month)) throw new Error('Mês inválido.');
@@ -163,6 +211,11 @@ export default class BankReconciliationService {
   static async suggestCreateDescription(context: BankContext, month: string, itemId: number) {
     await access(context);
     const [item] = await selectedItems(prisma, context.accountId, month, [itemId]);
+    const history = (await sharedExpenseHistory(context, [[item]])).get(item.description);
+    if (history) return {
+      suggestedDescription: history.description, suggestedCategoryId: history.categoryId,
+      suggestionCount: history.count, historyReason: history.reason
+    };
     if (item.identityKey.startsWith('OF:')) {
       const suggestion = await openFinanceSuggestion(context.companyId, context.userId, itemId);
       if (suggestion) return suggestion;
@@ -394,6 +447,10 @@ export default class BankReconciliationService {
     }));
     const decisions = await db.bankMatchDecision.findMany({ where: { contextKey: { in: [...new Set(ranked.flatMap(r => r.candidates.map(c => c.key)))] }, decision: 'REJECTED', reconciliation: { accountId: context.accountId } }, select: { contextKey: true } });
     const rejected = new Set(decisions.map(d => d.contextKey));
+    // In-transaction batch revalidation checks the reviewed keys and confidence, not display order.
+    const shared = db === prisma ? await sharedExpenseHistory(context, ranked
+      .filter(row => row.candidates.some(c => !rejected.has(c.key) && individualExpense(c)))
+      .map(row => row.items)) : undefined;
     const descriptionPair = (statement: string, transaction: string) => JSON.stringify([normalizeDescription(statement), normalizeDescription(transaction)]);
     const knownPairs = new Set(history.flatMap(g => g.items.length === 1 && g.transactions.length === 1 && g.transactions[0].transaction
       ? [descriptionPair(g.items[0].item.description, g.transactions[0].transaction.description)] : []));
@@ -434,6 +491,8 @@ export default class BankReconciliationService {
         aiMessage = 'Valor e data conferem sem ambiguidade identificada. A consulta à IA foi dispensada; confira antes de confirmar.';
       }
       candidates = candidates.map(candidate => ({ ...candidate, feedbackToken: signBankFeedback(context, month, candidate, guided ? GUIDED_BANK_RULE_VERSION : BANK_MATCH_RULE_VERSION) }));
+      // Viewer-specific history must never enter the AI request, its cache or the persisted feedback.
+      if (items.length === 1) candidates = prioritizeExpenseHistory(candidates, shared?.get(items[0].description));
       return { candidates, cacheId, aiMessage, limited, assessment, dependencies,
         ...(guided ? { diagnosis: diagnoseBankCandidates(candidates, limited, evidence), searchWindowDays: refined?.expanded ? 31 : 7 } : {}) };
     }));

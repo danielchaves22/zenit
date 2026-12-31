@@ -3,6 +3,11 @@ import { Loader2 } from 'lucide-react';
 import { BankCandidate } from '@/lib/bank-reconciliation';
 import { BankRowSearch } from '@/hooks/useBankRuleSearch';
 
+export function BankMatchHistory({ reason }: { reason?: string }) {
+  if (!reason) return null;
+  return <p className="my-2 break-words border-l-2 border-accent/50 pl-2 text-sm text-text">{reason}</p>;
+}
+
 export function BankMatchConfidence({ confidence }: { confidence?: BankCandidate['confidence'] }) {
   if (!confidence) return null;
   const label = { HIGH: 'Alta', MEDIUM_HIGH: 'Média alta', MEDIUM_LOW: 'Média baixa', LOW: 'Baixa' }[confidence.level];

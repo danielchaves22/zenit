@@ -988,7 +988,76 @@ describe('Credit-card reconciliation persisted sessions', () => {
       expect(refreshed.preview!.items[0].categorySuggestion.fromConfirmedHistory).not.toBe(true);
     });
 
-    it('prefers the last confirmation even for an older purchase and keeps distinct choices after resetting sessions', async () => {
+    it('uses bank confirmations for a date-divergent card suggestion without saving a decision or exposing the name after undo', async () => {
+      const bank = await prisma.financialAccount.create({ data: { name: 'Banco', type: 'CHECKING', companyId, balance: 1000 } });
+      const bankContext = { ...context, accountId: bank.id, role: 'ADMIN' };
+      const description = 'Padaria da Vila';
+      const groups = [];
+      for (const day of ['2026-08-05', '2026-08-07']) {
+        const row = await prisma.bankStatementItem.create({ data: {
+          accountId: bank.id, identityKey: day, description: merchant, normalizedDescription: normalizeDescription(merchant),
+          date: new Date(day), amount: -20
+        } });
+        groups.push(await BankReconciliationService.create(bankContext, '2026-08', {
+          itemIds: [row.id], description, categoryId, effectiveDate: day
+        }));
+      }
+      const purchases = await addInvoicePurchases(9, ['Outra compra', description], 32.5);
+      await prisma.financialTransaction.updateMany({ where: { id: { in: purchases.map(t => t.id) } },
+        data: { date: new Date('2026-09-05T12:00:00Z') } });
+      const workspace = await startOfx(9);
+      const preview = workspace.preview.items[0];
+      expect(preview).toMatchObject({
+        status: 'SIMILAR', reason: 'DATE_DIVERGENCE', historySuggestedMatchKey: 'transaction:' + purchases[1].id,
+        matchHistoryReason: expect.stringContaining('2 de 2'), suggestedDescription: description,
+        categorySuggestion: { categoryId }, progress: { resolution: 'PENDING' }
+      });
+      expect(preview.matchedTransactions.map(t => t.id)).toEqual([purchases[1].id, purchases[0].id]);
+      const stored = await prisma.creditCardReconciliationItem.findFirstOrThrow({ where: { sessionId: workspace.session.id } });
+      expect(stored.snapshot).not.toHaveProperty('matchHistoryReason');
+      expect(stored.snapshot).not.toHaveProperty('descriptionHistoryReason');
+      expect(workspace.progress.confirmedExistingCount).toBe(0);
+      for (const group of groups) await BankReconciliationService.undo(bankContext, '2026-08', group.groupId, 'Teste');
+      const after = await CreditCardReconciliationSessionService.get(context, 2026, 9);
+      expect(after.preview!.items[0]).toMatchObject({
+        status: 'SIMILAR', reason: 'DATE_DIVERGENCE', historySuggestedMatchKey: null,
+        suggestedDescription: null, progress: { resolution: 'PENDING' }
+      });
+    });
+
+    it('uses two confirmed card purchases to rank an existing bank expense in both views, without changing confidence', async () => {
+      const description = 'Padaria da Vila';
+      for (const month of [8, 9]) {
+        const started = await startCsv(month, '21,40');
+        await CreditCardReconciliationSessionService.commit(context, started.session.id, started.session.revision,
+          [{ itemId: started.preview.items[0].id, action: 'IMPORT', description, categoryId }]);
+      }
+      const bank = await prisma.financialAccount.create({ data: { name: 'Banco', type: 'CHECKING', companyId, balance: 1000 } });
+      const bankContext = { ...context, accountId: bank.id, role: 'ADMIN' };
+      const item = await prisma.bankStatementItem.create({ data: {
+        accountId: bank.id, identityKey: 'OF:test', description: merchant, normalizedDescription: normalizeDescription(merchant),
+        date: new Date('2026-10-05'), amount: -19
+      } });
+      for (const name of [description, 'Outra compra']) {
+        await prisma.financialTransaction.create({ data: { description: name, amount: 19, date: new Date('2026-10-06'),
+          type: 'EXPENSE', fromAccountId: bank.id, categoryId, companyId, createdBy: userId } });
+      }
+      expect(await BankReconciliationService.suggestCreateDescription(bankContext, '2026-10', item.id)).toMatchObject({
+        suggestedDescription: description, suggestedCategoryId: categoryId, historyReason: expect.stringContaining('2 de 2')
+      });
+      for (const strategy of ['classic', 'guided'] as const) {
+        const review = await BankReconciliationService.candidatesBatch(bankContext, '2026-10', [item.id], false, strategy);
+        const options = review.results[0].candidates;
+        expect(options).toHaveLength(2);
+        expect(options[0]).toMatchObject({
+          historyReason: expect.stringContaining('2 de 2'), transactions: [{ description }], confidence: { level: 'MEDIUM_LOW' }
+        });
+        expect(options[1].historyReason).toBeUndefined();
+      }
+      expect(await prisma.bankStatementItem.findUniqueOrThrow({ where: { id: item.id } })).toMatchObject({ activeGroupId: null });
+    });
+
+    it('keeps recent alternatives after reset but suggests the consistent name and its category', async () => {
       const otherCategory = await prisma.financialCategory.create({
         data: { name: 'Refeições', type: 'EXPENSE', companyId }
       });
@@ -1018,7 +1087,10 @@ describe('Credit-card reconciliation persisted sessions', () => {
         { ...choices[1], count: 1, lastConfirmedAt: lastConfirmedAt.get(choices[1].description) },
         { ...choices[0], count: 2, lastConfirmedAt: lastConfirmedAt.get(choices[0].description) }
       ]);
-      expect(later.preview.items[0].categorySuggestion.categoryId).toBe(otherCategory.id);
+      expect(later.preview.items[0]).toMatchObject({
+        suggestedDescription: choices[0].description, descriptionHistoryReason: expect.stringContaining('2 de 3'),
+        categorySuggestion: { categoryId }
+      });
       expect(later.preview.items[0].historySuggestedMatchKey).toBeFalsy();
       const otherCard = await prisma.financialAccount.create({
         data: {

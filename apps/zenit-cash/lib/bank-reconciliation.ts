@@ -6,6 +6,7 @@ export interface BankCreateSuggestion {
   suggestedDescription: string | null;
   suggestedCategoryId?: number | null;
   suggestionCount?: number;
+  historyReason?: string;
 }
 export interface BankTransaction {
   id: number; description: string; amount: string; date: string; effectiveDate?: string | null; dueDate?: string | null;
@@ -14,6 +15,7 @@ export interface BankTransaction {
 export interface BankCandidate {
   key: string; itemIds: number[]; items: BankItem[]; transactions: BankTransaction[];
   amount: string; difference: string; score: number; reason: string; source: 'RULE' | 'HISTORY' | 'AI'; model?: string;
+  historyReason?: string;
   confidence?: { level: 'HIGH' | 'MEDIUM_HIGH' | 'MEDIUM_LOW' | 'LOW'; reasons: string[] };
   feedbackToken?: string;
 }

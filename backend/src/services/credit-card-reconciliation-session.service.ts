@@ -956,16 +956,21 @@ async function buildWorkspace(
       return { invalidated: true as const };
     }
 
+    const previous = await previousDecisions(tx, context.companyId, session, preview.items);
+    const availableMatchKeys = new Set<string>();
     const workspacePreview = await projectPreviewForWorkspace(
       context,
       session,
       preview,
-      tx
+      tx,
+      (itemId, key) => {
+        if (!previous.has(itemId)) availableMatchKeys.add(key);
+      }
     );
-    const previous = await previousDecisions(tx, context.companyId, session, preview.items);
     return {
       invalidated: false as const,
       previous,
+      availableMatchKeys,
       session,
       persistedBySourceId,
       workspacePreview
@@ -983,7 +988,7 @@ async function buildWorkspace(
   // Description history depends on the viewer's access. Keep it out of shared session snapshots.
   const items = await addReconciliationDescriptionSuggestions(workspacePreview.items, {
     companyId: context.companyId, userId: context.userId
-  });
+  }, attempt.availableMatchKeys);
 
   return {
     session: sessionDto(session),
@@ -1329,7 +1334,8 @@ async function projectPreviewForWorkspace(
   context: CreditCardReconciliationSessionContext,
   session: any,
   preview: ReconciliationPreviewResult,
-  existingTx?: Prisma.TransactionClient
+  existingTx?: Prisma.TransactionClient,
+  onAvailableMatch?: (itemId: string, key: string) => void
 ): Promise<ReconciliationPreviewResult> {
   const db = existingTx ?? prisma;
   const transactionIds = Array.from(new Set(
@@ -1391,6 +1397,18 @@ async function projectPreviewForWorkspace(
     }
 
     if (item.status !== 'OK') {
+      // Reuse the current claims and invoice scope for viewer-only recommendations.
+      // Neither the proposal nor the viewer's history belongs in the persisted snapshot.
+      if (onAvailableMatch && item.status === 'SIMILAR' && !suppression &&
+          persisted?.resolution === CreditCardReconciliationItemResolution.PENDING) {
+        for (const match of item.matchedTransactions) {
+          if (match.id === null || claimsByTransactionId.has(match.id) || matchKeyUsage.get(match.matchKey) !== 1) continue;
+          const transaction = transactionById.get(match.id);
+          if (isOperationalTargetTransaction(transaction, context, session) && matchesCurrentFinancialIdentity(transaction, match)) {
+            onAvailableMatch(item.id, match.matchKey);
+          }
+        }
+      }
       return item;
     }
 

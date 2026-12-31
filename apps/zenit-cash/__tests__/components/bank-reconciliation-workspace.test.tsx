@@ -120,9 +120,15 @@ describe('Simplified bank reconciliation', () => {
     vi.mocked(api.post).mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
     await open(); fireEvent.click(selectAll());
     expect(screen.getByRole('button', { name: 'Conferir selecionados (2)' })).toBeDisabled();
-    await act(async () => complete({ data: { results: data.items.map((i, position) => ({ itemId: i.id, candidates: [{ ...candidate(i), confidence: { level: position ? 'MEDIUM_LOW' : 'MEDIUM_HIGH', reasons: ['Evidência revisada'] } }] })) } }));
+    const historyReason = 'Descrição confirmada em 6 de 7 conciliações (contas e cartões).';
+    await act(async () => complete({ data: { results: data.items.map((i, position) => ({ itemId: i.id, candidates: [{
+      ...candidate(i), historyReason: position ? undefined : historyReason,
+      confidence: { level: position ? 'MEDIUM_LOW' : 'MEDIUM_HIGH', reasons: ['Evidência revisada'] }
+    }] })) } }));
+    expect(screen.getByText(historyReason)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Conferir selecionados (2)' }));
     const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText(historyReason)).toBeVisible();
     expect(within(dialog).getByText('Confiabilidade média alta')).toBeInTheDocument();
     expect(within(dialog).getByText('Confiabilidade média baixa')).toBeInTheDocument();
     for (const id of [1, 2]) {
@@ -134,6 +140,7 @@ describe('Simplified bank reconciliation', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     const calls = vi.mocked(api.post).mock.calls.filter(([url]) => String(url).endsWith('/confirm/batch'));
     expect(calls).toHaveLength(1);
+    expect(JSON.stringify(calls[0][1])).not.toContain(historyReason);
     expect((calls[0][1] as any).matches.map((match: any) => match.itemId)).toEqual([1, 2]);
     expect(screen.getAllByRole('button', { name: 'Conciliado' })).toHaveLength(2);
     expect(vi.mocked(api.post).mock.calls.filter(([, body]: any) => (body.useAi === true || body.useAi === 'auto'))).toHaveLength(0);
@@ -297,7 +304,9 @@ describe('Simplified bank reconciliation', () => {
         { id: 11, name: 'Mercado', color: '#22c55e', icon: 'shopping-cart', type: 'EXPENSE', parentId: 10 }
       ] } as any;
       if (String(url) === '/financial/accounts') return { data: [] } as any;
-      if (String(url).endsWith('/items/1/description-suggestion')) return { data: { suggestedDescription: 'Feira de sábado' } } as any;
+      if (String(url).endsWith('/items/1/description-suggestion')) return { data: {
+        suggestedDescription: 'Feira de sábado', suggestedCategoryId: 10, historyReason: 'Descrição confirmada em 4 de 5 conciliações (cartões).'
+      } } as any;
       if (String(url) === '/financial/transactions/autocomplete') return { data: { suggestions: [
         { description: 'Mercado do bairro', frequency: 4, categoryId: 11, categoryName: 'Mercado' }
       ] } } as any;
@@ -310,6 +319,8 @@ describe('Simplified bank reconciliation', () => {
 
     const descriptionInput = await screen.findByRole('textbox', { name: 'Descrição *' });
     await waitFor(() => expect(descriptionInput).toHaveValue('Feira de sábado'));
+    expect(screen.getByText(/Descrição confirmada em 4 de 5/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Usar categoria · Alimentação' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Criar e conciliar' })).toBeDisabled();
 
     await user.clear(descriptionInput);

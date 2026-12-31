@@ -4,7 +4,7 @@ import { ArrowRight, Check, Search } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { BankCandidate, BankDiagnosis, BankItem, BankSearchResult, BankTransaction, bankCurrency, bankDate } from '@/lib/bank-reconciliation';
 import { BankRowSearch } from '@/hooks/useBankRuleSearch';
-import { BankMatchConfidence } from './BankMatchConfidence';
+import { BankMatchConfidence, BankMatchHistory } from './BankMatchConfidence';
 import BankManualMatchSearch from './BankManualMatchSearch';
 import BankOpenFinanceSource from './BankOpenFinanceSource';
 
@@ -150,6 +150,7 @@ export default function BankGuidedQueue(props: Props) {
           {candidate && <div className="mt-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2"><BankMatchConfidence confidence={candidate.confidence} /><span className={`text-sm font-semibold ${Number(candidate.difference) ? 'text-tone-amber' : 'text-tone-emerald'}`}>Diferença: {bankCurrency(candidate.difference)}</span></div>
             <p className="text-xs text-text-muted">{Array.from(new Set(candidate.confidence?.reasons || [candidate.reason])).join(' · ')}.</p>
+            <BankMatchHistory reason={candidate.historyReason} />
             {Number(candidate.difference) !== 0 && <p className="text-sm text-tone-amber">Confira o valor no lançamento do Cash. O vínculo só poderá ser confirmado quando os totais conferirem.</p>}
             <div className="flex flex-wrap gap-2"><Button disabled={busy || props.aiBusy || Number(candidate.difference) !== 0} onClick={() => props.onReview(candidate.items, candidate.transactions, candidate, result?.cacheId)}><Check size={15} /> Conferir e confirmar</Button>
               <Button variant="outline" disabled={busy || props.aiBusy} onClick={() => props.onReject(candidate)}>Não corresponde</Button></div>

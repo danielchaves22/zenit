@@ -2,8 +2,10 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { createHash, randomUUID } from 'crypto';
 import { normalizeCreditCardHistoryDescription } from '../../src/services/credit-card-reconciliation-history.service';
 import {
+  loadConfirmedExpenseHistory,
   loadExpenseCategoriesByDescription,
-  loadReconciliationDescriptionSuggestions
+  loadReconciliationDescriptionSuggestions,
+  sameHistoryDescription
 } from '../../src/services/reconciliation-description-suggestion.service';
 
 const db = new PrismaClient();
@@ -33,11 +35,13 @@ async function fixture(tx: Prisma.TransactionClient) {
     kind: 'PURCHASE', amount: 50, date, confirmedAt: new Date('2026-11-10Z')
   } });
   const reconciliation = await tx.bankReconciliation.create({ data: { accountId: bank.id, month: '2026-11' } });
-  async function linkBank(description: string, confirmedAt: string, otherAccountId?: number) {
-    const transaction = await tx.financialTransaction.create({ data: { companyId, createdBy: userId, toAccountId: bank.id,
-      fromAccountId: otherAccountId, type: otherAccountId ? 'TRANSFER' : 'INCOME', amount: 20, date, description } });
+  async function linkBank(description: string, confirmedAt: string, otherAccountId?: number, expenseCategory?: number) {
+    const transaction = await tx.financialTransaction.create({ data: { companyId, createdBy: userId,
+      toAccountId: expenseCategory ? null : bank.id, fromAccountId: expenseCategory ? bank.id : otherAccountId,
+      type: expenseCategory ? 'EXPENSE' : otherAccountId ? 'TRANSFER' : 'INCOME', categoryId: expenseCategory,
+      amount: 20, date, description } });
     const item = await tx.bankStatementItem.create({ data: { accountId: bank.id, identityKey: randomUUID(), date,
-      amount: 20, description: alternate, normalizedDescription: 'CAFE 010 A B' } });
+      amount: expenseCategory ? -20 : 20, description: alternate, normalizedDescription: 'CAFE 010 A B' } });
     const group = await tx.bankReconciliationGroup.create({ data: { reconciliationId: reconciliation.id, createdBy: userId,
       createdAt: new Date(confirmedAt), items: { create: { itemId: item.id } }, transactions: { create: {
         accountId: bank.id, originalTransactionId: transaction.id, transactionId: transaction.id, snapshot: {}
@@ -46,7 +50,11 @@ async function fixture(tx: Prisma.TransactionClient) {
     return { item, group, transaction };
   }
   const load = (sources = [raw]) => loadReconciliationDescriptionSuggestions({ companyId, userId, sourceDescriptions: sources, existingTx: tx });
-  return { userId, companyId, membership, grant, card, bank, hidden, expense, linkBank, load };
+  const history = (sourceDescriptions = [raw]) => loadConfirmedExpenseHistory({
+    companyId, userId, sourceDescriptions, existingTx: tx
+  });
+  const linkExpense = (description: string, category: number) => linkBank(description, '2026-11-23Z', undefined, category);
+  return { userId, companyId, membership, grant, card, bank, hidden, expense, linkBank, linkExpense, load, history };
 }
 
 // Roll back synthetic workspaces even on assertion failures. No fixture survives into another test suite.
@@ -60,6 +68,64 @@ async function check(run: (tx: Prisma.TransactionClient) => Promise<void>) {
 }
 
 afterAll(() => db.$disconnect());
+
+it('combines confirmed card and bank names without multiplying equivalent labels or voting for a category on a tie', () => check(async tx => {
+  const f = await fixture(tx);
+  const category = (name: string) => tx.financialCategory.create({ data: { companyId: f.companyId, name, type: 'EXPENSE' } });
+  const a = await category('Alimentação'), b = await category('Outras');
+  await tx.financialTransaction.update({ where: { id: f.expense.id }, data: { categoryId: a.id } });
+  expect(await f.history()).toEqual(new Map());
+  const first = await f.linkExpense('Descricao DO Cartao', b.id);
+  await f.linkBank('Recebimento', '2026-11-24Z');
+  await f.linkBank('Transferência', '2026-11-24Z', f.hidden.id);
+  const result = await f.history([raw, raw, alternate, 'Café-011 A&B', 'Cafe 010 A+B', '']);
+  expect(result.size).toBe(2);
+  expect(result.get(alternate)).toEqual(result.get(raw));
+  const pair = result.get(raw)!;
+  expect(pair).toMatchObject({ description: first.transaction.description, count: 2, total: 2,
+    categoryId: null, categoryCount: 0, reason: expect.stringContaining('contas e cartões') });
+  expect(sameHistoryDescription(pair.description, f.expense.description)).toBe(true);
+  expect(sameHistoryDescription('Loja 12', 'Loja 13')).toBe(false);
+  expect(sameHistoryDescription('A&B', 'A+B')).toBe(false);
+  await f.linkExpense(f.expense.description, a.id);
+  const three = (await f.history()).get(raw)!;
+  expect(three).toMatchObject({ count: 3, total: 3, categoryId: a.id, categoryCount: 2 });
+  expect(three.weight).toBeGreaterThan(pair.weight);
+  await f.linkExpense('Outro nome', b.id);
+  const mixed = (await f.history()).get(raw)!;
+  expect(mixed).toMatchObject({ count: 3, total: 4, categoryId: a.id, categoryCount: 2 });
+  expect(mixed.weight).toBeLessThan(three.weight);
+  await f.linkExpense('Outro nome', b.id);
+  expect(await f.history()).toEqual(new Map());
+}));
+
+it('drops stale, grouped, undone and inaccessible evidence immediately', () => check(async tx => {
+  const f = await fixture(tx);
+  const category = await tx.financialCategory.create({ data: { companyId: f.companyId, name: 'Compras' } });
+  const { group, transaction } = await f.linkExpense(f.expense.description, category.id);
+  expect((await f.history()).get(raw)?.count).toBe(2);
+  const extra = await tx.bankStatementItem.create({ data: { accountId: f.bank.id, identityKey: randomUUID(), date,
+    amount: -20, description: raw, normalizedDescription: 'CAFE 010 A B', activeGroupId: group.id } });
+  await tx.bankReconciliationGroupItem.create({ data: { groupId: group.id, itemId: extra.id } });
+  expect(await f.history()).toEqual(new Map());
+  await tx.bankStatementItem.delete({ where: { id: extra.id } });
+  await tx.bankReconciliationGroup.update({ where: { id: group.id }, data: { status: 'UNDONE' } });
+  expect(await f.history()).toEqual(new Map());
+  await tx.bankReconciliationGroup.update({ where: { id: group.id }, data: { status: 'CONFIRMED' } });
+  await tx.financialTransaction.update({ where: { id: transaction.id }, data: { description: 'Corrigido' } });
+  expect(await f.history()).toEqual(new Map());
+  await tx.financialTransaction.update({ where: { id: transaction.id }, data: { description: f.expense.description } });
+  await tx.financialTransaction.update({ where: { id: f.expense.id }, data: { amount: 51 } });
+  expect(await f.history()).toEqual(new Map());
+  await tx.financialTransaction.update({ where: { id: f.expense.id }, data: { amount: 50 } });
+  expect((await f.history()).size).toBe(1);
+  await tx.userFinancialAccountAccess.deleteMany({ where: { userId: f.userId, financialAccountId: f.card.id } });
+  expect(await f.history()).toEqual(new Map());
+  await f.linkExpense(f.expense.description, category.id);
+  expect((await f.history()).get(raw)).toMatchObject({ count: 2, total: 2, reason: expect.stringContaining('(contas)') });
+  await tx.userAppGrant.update({ where: { id: f.grant.id }, data: { granted: false } });
+  expect(await f.history()).toEqual(new Map());
+}));
 
 it('counts only visible expenses with the full description and breaks ties by most recent use', () => check(async tx => {
   const { companyId, userId, bank, card, hidden, grant } = await fixture(tx);
@@ -136,11 +202,17 @@ it('requires Cash membership, feature and account grants, including the other si
 
 it('does not cross workspaces even for a user who manages accounts in both', () => check(async tx => {
   const f = await fixture(tx);
+  const category = await tx.financialCategory.create({ data: { companyId: f.companyId, name: 'Compras' } });
+  await f.linkExpense(f.expense.description, category.id);
+  expect((await f.history()).get(raw)?.count).toBe(2);
   const other = await tx.company.create({ data: { name: 'Other workspace', code: 75813925 } });
   await tx.userCompany.create({ data: { companyId: other.id, userId: f.userId, role: 'SUPERUSER' } });
   await tx.companyAppEntitlement.create({ data: { appId: f.grant.appId, companyId: other.id } });
   await tx.userAppGrant.create({ data: { appId: f.grant.appId, companyId: other.id, userId: f.userId } });
   expect(await loadReconciliationDescriptionSuggestions({
+    companyId: other.id, userId: f.userId, sourceDescriptions: [raw], existingTx: tx
+  })).toEqual(new Map());
+  expect(await loadConfirmedExpenseHistory({
     companyId: other.id, userId: f.userId, sourceDescriptions: [raw], existingTx: tx
   })).toEqual(new Map());
   expect((await f.load()).get(raw)).toBe('Descrição do cartão');

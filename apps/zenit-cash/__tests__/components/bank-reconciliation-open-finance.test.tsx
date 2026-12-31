@@ -56,7 +56,8 @@ beforeEach(() => {
     ] } as any;
     if (url === '/financial/accounts') return { data: [] } as any;
     if (url.endsWith('/description-suggestion')) return { data: {
-      suggestedCategoryId: category, suggestionCount: 4, suggestedDescription: 'Abastecimento'
+      suggestedCategoryId: category, suggestionCount: 4, suggestedDescription: 'Abastecimento',
+      historyReason: 'Descrição confirmada em 4 de 5 conciliações (contas e cartões).'
     } } as any;
     return { data } as any;
   });
@@ -194,6 +195,8 @@ describe('Conciliação por Open Finance', () => {
     const input = screen.getByRole('textbox', { name: 'Descrição *' });
     const confirm = screen.getByRole('button', { name: 'Criar e conciliar' });
     expect(input).toHaveValue('Posto Central');
+    expect(screen.getByText(/Descrição confirmada em 4 de 5/)).toBeVisible();
+    expect(screen.queryByText(/4 confirmações/)).not.toBeInTheDocument();
     expect(confirm).toBeDisabled();
     fireEvent.click(useDescription);
     expect(input).toHaveValue('Abastecimento');
@@ -206,6 +209,14 @@ describe('Conciliação por Open Finance', () => {
     fireEvent.click(confirm);
     await waitFor(() => expect(api.post).toHaveBeenCalledWith('/financial/accounts/12/reconciliation-v2/2026-08/transactions',
       { itemIds: [42], description: 'Abastecimento', effectiveDate: item.date, categoryId: 9, transferAccountId: undefined }));
+  });
+
+  it('oculta a sugestão de despesa ao trocar o tipo para transferência', async () => {
+    await createMissing();
+    fireEvent.click(screen.getByRole('checkbox', { name: /transferência entre minhas contas/ }));
+    expect(screen.queryByText(/Descrição confirmada em/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Usar (categoria|descrição)/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Descrição *' })).toHaveValue('Posto Central');
   });
 
   it.each([2, 3, 99])('rejeita uma categoria de outro tipo, inativa ou indisponível (%s)', async id => {

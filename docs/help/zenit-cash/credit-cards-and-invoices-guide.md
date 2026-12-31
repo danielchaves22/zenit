@@ -7,7 +7,7 @@ audience: user
 visibility: public
 status: active
 owner: product
-last_reviewed: 2026-11-23
+last_reviewed: 2026-12-31
 summary: Organize compras no cartão, parcelas, vencimentos e pagamentos sem duplicar despesas.
 ---
 
@@ -40,7 +40,7 @@ Na conciliação de cartão, revise os itens importados e as associações suger
 
 ### Reutilizar a descrição de um lançamento conciliado
 
-Ao criar um lançamento, o Cash procura a última vez em que alguém importou ou vinculou explicitamente o mesmo texto de extrato a um lançamento. A busca inclui as contas e os cartões que você pode consultar no espaço atual, inclusive a fatura em andamento. Você pode editar a descrição sugerida antes de importar.
+Ao criar uma despesa, o Cash dá prioridade ao nome usado de forma consistente para o mesmo texto do banco. A busca inclui as contas e os cartões que você pode consultar no espaço atual, inclusive a fatura em andamento. Sem um padrão consistente, a última descrição confirmada ainda pode aparecer. Você pode editar a sugestão antes de importar.
 
 Por exemplo, depois de importar `sem*Parar*Abastece` como **Sem Parar**, a próxima compra com o mesmo texto já pode abrir como **Sem Parar**, mesmo que tenha outro valor. A descrição original da fatura continua visível para conferência.
 
@@ -48,7 +48,7 @@ O Cash sugere a categoria separadamente, usando as escolhas e regras aplicáveis
 
 Na visão **Detalhada**, as alternativas aparecem junto aos campos da nova despesa. Em **Lado a lado**, clique em **Revisar lançamento** para abrir esses mesmos campos. Em ambas as visões, você pode escolher outra sugestão ou editar a descrição e a categoria antes de importar. Se só a categoria variar entre as sugestões, basta escolher a categoria desejada.
 
-Quando há mais de um lançamento compatível na fatura atual, o histórico também pode destacar um deles para você conferir. Verifique a data, o valor e a parcela antes de confirmar o vínculo.
+O [histórico de contas e cartões](reconciliation-guide.md#como-o-historico-ajuda-na-conferencia) pode destacar uma compra da fatura atual, inclusive quando a data difere. O destaque ajuda a escolher entre lançamentos compatíveis e preserva a indicação de divergência. Verifique a data, o valor e a parcela antes de confirmar o vínculo.
 
 ### Vincular uma cobrança a uma fixa projetada
 

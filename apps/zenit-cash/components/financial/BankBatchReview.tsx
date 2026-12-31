@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { Button } from '@/components/ui/Button';
 import { BankCandidate, BankItem, bankCurrency, bankDate } from '@/lib/bank-reconciliation';
-import { BankMatchConfidence } from './BankMatchConfidence';
+import { BankMatchConfidence, BankMatchHistory } from './BankMatchConfidence';
 
 export interface BankBatchSnapshot {
   candidates: BankCandidate[];
@@ -12,7 +12,7 @@ export default function BankBatchReview({ snapshot, busy, error, onClose, onConf
 }) {
   const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => { const previous = document.activeElement as HTMLElement; dialog.current?.focus(); return () => previous?.focus(); }, []);
-  return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onKeyDown={event => {
+  return <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4" onKeyDown={event => {
     if (event.key === 'Escape' && !busy) onClose();
     if (event.key === 'Tab') {
       const buttons = dialog.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])');
@@ -37,6 +37,7 @@ export default function BankBatchReview({ snapshot, busy, error, onClose, onConf
           </div>
           <p className="mt-3 text-xs text-text-muted">{candidate.reason}</p>
           {!!candidate.confidence?.reasons.length && <p className="mt-1 text-xs text-text-muted">{candidate.confidence.reasons.join(' · ')}</p>}
+          <BankMatchHistory reason={candidate.historyReason} />
         </article>)}
         {!!snapshot.excluded.length && <div className="rounded-lg border border-tone-amber/25 p-3 text-sm">
           <h3 className="mb-2 font-semibold text-tone-amber">{snapshot.excluded.length} movimento(s) precisam de conferência individual</h3>

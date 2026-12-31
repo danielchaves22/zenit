@@ -1,7 +1,7 @@
 import React from 'react';
 import { Button } from '@/components/ui/Button';
 import { BankCandidate, BankItem, BankSearchResult, bankCurrency, bankDate } from '@/lib/bank-reconciliation';
-import { BankMatchConfidence } from './BankMatchConfidence';
+import { BankMatchConfidence, BankMatchHistory } from './BankMatchConfidence';
 
 interface Props {
   results: BankSearchResult[];
@@ -22,6 +22,7 @@ export default function BankMatchSuggestions({ results, items, disabled, onRevie
       {candidate.items.length > 1 && <p className="mt-2 text-sm text-tone-amber">Agrupa {candidate.items.length} itens do extrato: {candidate.items.map(i => bankCurrency(i.amount)).join(' + ')}.</p>}
       <p className="my-3 text-sm text-text-muted">{candidate.reason}</p>
       {candidate.confidence && <p className="mb-3 text-xs text-text-muted">{candidate.confidence.reasons.join(' · ')}.</p>}
+      <BankMatchHistory reason={candidate.historyReason} />
       <div className="flex flex-wrap gap-2"><Button disabled={disabled} onClick={() => onReview(candidate, cacheId)}>Revisar vínculo</Button><Button variant="outline" disabled={disabled} onClick={() => onReject(candidate)}>Não corresponde</Button></div>
     </div>;
   }

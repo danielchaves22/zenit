@@ -83,7 +83,7 @@ type ParsedStatementItem = {
 };
 
 type ParsedStatement = {
-  openFinance?: { billKey: string };
+  openFinance?: { billKey: string; provisional?: false } | { provisional: true; unavailableCount: number };
   sourceType: CreditCardReconciliationSourceType;
   fileName: string | null;
   dueDate: Date;
@@ -2950,15 +2950,19 @@ function buildValueComparison(
   };
 }
 
-// The only producer of this snapshot is fetchCardSnapshot. HTTP file uploads never accept this type.
+// Only server-side Pluggy reads produce these snapshots. File uploads never accept this type.
 function parseOpenFinanceStatement(
   snapshot: CardSnapshot,
   fileName: string | null,
   target: StatementTargetReference,
   account: { id: number; statementClosingDay: number | null; statementDueDay: number | null }
 ): ParsedStatement {
-  const dueDate = parseYyyyMmDd(snapshot.dueDate);
   const expected = buildImportedStatementInvoiceReference(target, account).dueDate;
+  if (snapshot.provisional && (target.referenceYear !== snapshot.referenceYear ||
+      target.referenceMonth !== snapshot.referenceMonth)) {
+    throw new Error('A conciliação provisória pertence a outra fatura do Cash.');
+  }
+  const dueDate = snapshot.provisional ? expected : parseYyyyMmDd(snapshot.dueDate);
   if (dueDate.getFullYear() !== expected.getFullYear() || dueDate.getMonth() !== expected.getMonth()) {
     throw new Error('A fatura selecionada não corresponde ao mês de vencimento previsto no Cash.');
   }
@@ -2999,7 +3003,10 @@ function parseOpenFinanceStatement(
   return {
     ...target, sourceType: 'OPEN_FINANCE', fileName, dueDate, totalAmount: snapshot.totalAmount,
     parsedNetAmount: items.reduce((sum, item) => sum.plus(item.signedAmount), new Prisma.Decimal(0)).toString(),
-    openFinance: { billKey: snapshot.billKey }, items
+    openFinance: snapshot.provisional
+      ? { provisional: true, unavailableCount: items.filter(item => item.openFinance?.unavailable).length }
+      : { billKey: snapshot.billKey },
+    items
   };
 }
 
@@ -3310,11 +3317,12 @@ export default class CreditCardStatementReconciliationService {
       const canImportSelectedAction = action === 'IMPORT_CREDIT'
         ? item.canImportAsCredit
         : item.canImport;
-      if (!canImportSelectedAction) {
+      if (!canImportSelectedAction || item.openFinance?.unavailable) {
         results.push({
           itemId,
           status: 'SKIPPED_NOT_IMPORTABLE',
-          message: item.nonImportableReason || 'Item nao pode ser importado',
+          message: item.openFinance?.unavailable ? 'Compra indisponível. Atualize a fatura.' :
+            item.nonImportableReason || 'Item nao pode ser importado',
           createdTransactionIds: []
         });
         continue;

@@ -37,13 +37,25 @@ Em **Cartões de crédito**, edite o cartão. Se quiser, escolha a **Conta finan
 
 Em **Conexão do banco emissor**, confira o banco sugerido ou escolha outra conexão do Passport. Clique em **Consultar cartões**, selecione o cartão pelo final do número e salve. Você pode fazer isso mesmo sem indicar uma conta pagadora. Cada cartão do Open Finance só pode estar vinculado a um cartão do Cash.
 
-Na conciliação do cartão, clique em **Consultar Open Finance** e escolha a fatura pelo vencimento. Se o fechamento for em um mês e o vencimento no seguinte, a referência do Cash continua sendo o mês do fechamento. Confira o total do banco e a diferença para o Cash. Faturas já pagas no Cash ficam bloqueadas. A seção **Sem fatura identificada** mostra para consulta os movimentos dos últimos 60 dias que o banco ainda não associou a uma fatura.
+Na conciliação do cartão, clique em **Consultar Open Finance** e escolha a fatura pelo vencimento. Se o fechamento for em um mês e o vencimento no seguinte, a referência do Cash continua sendo o mês do fechamento. Confira o total do banco e a diferença para o Cash. Faturas já pagas no Cash ficam bloqueadas.
 
 Revise cada correspondência, confirme compras existentes e escolha o que importar. Classifique créditos e estornos separadamente. Pagamentos de fatura são informativos. Ao importar uma parcela, o Cash registra apenas a parcela exibida.
 
 Ao sugerir uma descrição para uma nova despesa de cartão, o Cash também sugere a categoria mais usada com essa descrição nas contas e cartões que você pode consultar no espaço. Se houver empate, prevalece a categoria do lançamento mais recente. Você pode alterar os dois campos antes de importar. Essa regra vale para faturas do Open Finance e de arquivos.
 
 Quando uma despesa fixa já lançada tiver valor diferente do cobrado pelo banco, escolha **Vincular mantendo** para preservar o valor do Cash. O item passa para **OK** e a diferença aceita continua visível na conferência e no CSV. Use **Ajustar e vincular** para aplicar o valor da fatura àquela ocorrência. As duas opções mantêm o valor cadastrado para os próximos meses.
+
+### Conciliar antes do fechamento
+
+1. Clique em **Consultar Open Finance** e abra **Sem fatura identificada**. A lista reúne compras dos últimos 60 dias que o banco ainda não associou a uma fatura. Podem ser de meses diferentes.
+2. Marque apenas as compras desejadas, confira a **Fatura no Cash** e clique em **Iniciar provisória**. A seleção inicia a conferência. Nenhuma compra é importada nessa etapa.
+3. Vincule, importe ou ignore os itens individualmente. O **Total parcial** soma os itens escolhidos. Qualquer lançamento que você importar já passa a fazer parte do Cash.
+4. Para incluir mais compras, use **Atualizar fatura**, mantenha **Continuar provisória** quando houver escolha, marque as novas compras e clique em **Comparar**. Confira a prévia antes de confirmar. Se uma compra deixar de aparecer na lista do banco, o Cash mantém a decisão e o valor no total parcial até a conferência definitiva.
+5. Quando o banco informar a fatura, clique em **Atualizar fatura** e escolha a definitiva do vencimento correto. Clique em **Comparar**, revise as mudanças e confirme em **Usar fatura definitiva**. As decisões válidas para compras que continuam iguais são mantidas. Resolva as pendências para liberar **Concluir**.
+
+Se o banco trocar o identificador da compra, confira a correspondência antes de transferir uma decisão. Quando houver opções parecidas, escolha o lançamento certo em **Lançamento da provisória**. Se for uma despesa diferente, use **É outra compra** para liberar a importação manual. Para uma despesa fixa alterada, confira novamente a ocorrência e o valor a manter.
+
+Se uma compra entrar em outro mês, atualize primeiro a fatura de origem com a definitiva. Na fatura de destino, use **Transferir decisão** quando disponível. O Cash só reaproveita vínculos com lançamentos que já estejam na fatura de destino. A transferência não move despesas entre faturas nem altera os valores.
 
 ### Atualizar uma fatura em andamento
 

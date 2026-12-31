@@ -49,6 +49,10 @@ function identity({ item }: Row, omit?: 'amount' | 'date') {
   ]);
 }
 
+export function movementIdentity(item: ReconciliationPreviewItem, omit?: 'amount' | 'date') {
+  return identity({ item, id: item.id }, omit);
+}
+
 function index(rows: Set<Row>, key: (row: Row) => string) {
   const groups = new Map<string, Row[]>();
   for (const row of rows) {

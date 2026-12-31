@@ -58,6 +58,10 @@ A fatura passa a mostrar uma única ocorrência do Dropbox. A previsão dos pró
 
 Em outra fatura do cartão, quando a descrição já vinculada aparecer com um valor diferente, o Cash pode sugerir a fixa daquele mês para você conferir. Se o banco mudar o texto da cobrança, você também pode selecionar a fixa manualmente.
 
+## Conferir compras antes do fechamento
+
+Na conciliação do cartão, use **Consultar Open Finance**, expanda **Sem fatura identificada** e marque as compras do período. Confira o mês e clique em **Iniciar provisória**. Use **Atualizar fatura** para acrescentar compras e, depois, para comparar com a fatura definitiva. Veja [como conciliar antes do fechamento](reconciliation-guide.md#conciliar-antes-do-fechamento).
+
 ## Conciliar a fatura do Nubank
 
 Na conciliação do cartão Nubank, selecione a fatura que deseja conferir e use

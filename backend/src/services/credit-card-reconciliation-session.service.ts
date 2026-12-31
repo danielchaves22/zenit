@@ -23,10 +23,11 @@ import FinancialTransactionService from './financial-transaction.service';
 import CreditCardReconciliationValueAnalysisService from './credit-card-reconciliation-value-analysis.service';
 import { recordCreditCardDescriptionHistory } from './credit-card-reconciliation-history.service';
 import { markRefreshChanged, planCardRefresh } from './credit-card-reconciliation-refresh';
+import { decisionEvidence, previousDecisions } from './credit-card-provisional-decisions';
 import { parseCreditCardOfx } from './credit-card-ofx-parser';
 import { OpenFinanceError } from './open-finance-access';
 import {
-  checkSessionOwner, fetchCardSnapshot, validateCardLink, verifyCardSnapshot
+  checkSessionOwner, fetchCardSnapshot, fetchProvisionalSnapshot, validateCardLink, verifyCardSnapshot
 } from './credit-card-open-finance-snapshot';
 
 const PARSER_VERSION = 2;
@@ -82,14 +83,16 @@ type StartSessionInput = {
 } & (
   | { sourceType: Exclude<CreditCardReconciliationSourceType, 'OPEN_FINANCE'>; fileBase64: string; fileName: string }
   | { sourceType: 'OPEN_FINANCE'; billKey: string }
+  | { sourceType: 'OPEN_FINANCE'; provisionalItemKeys: string[] }
 );
 
 type RefreshInput = { expectedRevision: number; previewToken?: string } & (
   | { sourceType: Exclude<CreditCardReconciliationSourceType, 'OPEN_FINANCE'>; fileBase64: string; fileName: string }
-  | { sourceType: 'OPEN_FINANCE' }
+  | { sourceType: 'OPEN_FINANCE'; billKey?: string; provisionalItemKeys?: string[] }
 );
 
 type RefreshPreview = Pick<ReturnType<typeof planCardRefresh>, 'summary' | 'changes'> & {
+  unavailable?: Array<{ id: string; description: string; date: string | null; amount: string }>;
   previewToken: string;
   unchanged: boolean;
   previousTotal: string;
@@ -112,7 +115,10 @@ type CommitSelection = {
 
 type ItemDecisionInput = {
   expectedRevision: number;
+  previousDecisionToken?: string;
   decision:
+    | 'TRANSFER_PREVIOUS'
+    | 'REVIEW_DISTINCT'
     | 'CONFIRM_EXISTING'
     | 'IGNORE'
     | 'RESTORE'
@@ -956,8 +962,10 @@ async function buildWorkspace(
       preview,
       tx
     );
+    const previous = await previousDecisions(tx, context.companyId, session, preview.items);
     return {
       invalidated: false as const,
+      previous,
       session,
       persistedBySourceId,
       workspacePreview
@@ -989,6 +997,7 @@ async function buildWorkspace(
 
         return {
           ...item,
+          previousDecision: terminal ? undefined : attempt.previous.get(item.id)?.view,
           progress: {
             itemId: persisted.sourceItemId,
             identityKey: persisted.identityKey,
@@ -1789,7 +1798,29 @@ function isPrismaUniqueError(error: unknown) {
 
 type SavedSession = Awaited<ReturnType<typeof loadScopedSession>>;
 type WorkspaceSession = NonNullable<Awaited<ReturnType<typeof loadWorkspaceSession>>>;
-type RefreshSource = { fileName: string; fileData: Buffer };
+type RefreshSource = { fileName: string; fileData: Buffer; openFinanceBillKey?: string | null };
+
+function provisional(session: Pick<SavedSession, 'sourceType' | 'openFinanceBillKey'>) {
+  return session.sourceType === 'OPEN_FINANCE' && !session.openFinanceBillKey;
+}
+
+// The account row is locked before checking. Two different billing periods
+// must never acquire the same unbilled transaction concurrently.
+async function assertAvailableMovements(
+  tx: Prisma.TransactionClient, accountId: number, currentId: number | undefined, keys: string[]
+) {
+  if (!keys.length) return;
+  const conflict = await tx.creditCardReconciliationItem.findFirst({
+    where: {
+      sourceItemId: { in: keys },
+      session: { accountId, sourceType: 'OPEN_FINANCE', ...(currentId && { id: { not: currentId } }) }
+    },
+    select: { id: true }
+  });
+  if (conflict) {
+    throw new OpenFinanceError('Uma das compras já está em outra conciliação deste cartão. Atualize a lista e revise a seleção.', 409);
+  }
+}
 
 function refreshConflict() {
   return new CreditCardReconciliationSessionError(
@@ -1812,8 +1843,16 @@ async function readRefreshSource(
   context: CreditCardReconciliationSessionContext, session: SavedSession, input: RefreshInput
 ): Promise<RefreshSource> {
   if (input.sourceType === 'OPEN_FINANCE') {
-    if (!session.openFinanceBillKey || !session.openFinanceAccountKey) throw refreshConflict();
-    const latest = await fetchCardSnapshot(context, session.openFinanceBillKey);
+    if (!session.openFinanceAccountKey) throw refreshConflict();
+    if (session.openFinanceBillKey && (input.billKey !== undefined || input.provisionalItemKeys !== undefined)) {
+      throw new OpenFinanceError('Uma fatura definitiva só pode ser atualizada com a mesma fatura do banco.', 409);
+    }
+    if (input.billKey !== undefined && input.provisionalItemKeys !== undefined) throw refreshConflict();
+    const billKey = session.openFinanceBillKey ?? input.billKey;
+    const latest = billKey
+      ? await fetchCardSnapshot(context, billKey)
+      : await fetchProvisionalSnapshot(context, input.provisionalItemKeys ?? [],
+        session.referenceYear, session.referenceMonth, session.fileData);
     if (latest.openFinanceAccountKey !== session.openFinanceAccountKey) throw refreshConflict();
     return latest;
   }
@@ -1871,6 +1910,7 @@ async function saveRefresh(
     where: { ...revisionCasWhere(sessionId, session.revision), status: 'OPEN' },
     data: {
       fileName: source.fileName, fileData: source.fileData, fileHash,
+      openFinanceBillKey: source.openFinanceBillKey,
       statementSnapshot: asJson(incoming.statement), parserVersion: PARSER_VERSION,
       revision: { increment: 1 }, updatedBy: context.userId, activeMutationToken: null, activeMutationAt: null
     }
@@ -1925,8 +1965,10 @@ async function saveRefresh(
       sessionId, userId: context.userId, action: 'REFRESH',
       details: asJson({
         previousFileHash: session.fileHash, fileHash, summary: plan.summary,
+        ...(provisional(session) && { provisionalAccount: session.openFinanceAccountKey }),
         retired: retired.map(item => ({
           itemId: item.id, sourceItemId: item.sourceItemId, resolution: item.resolution,
+          ...(provisional(session) && decisionEvidence(item)),
           transactionIds: item.transactions.map(link => link.transactionId)
         }))
       })
@@ -1942,7 +1984,7 @@ function refreshStatement(
 ): Promise<RefreshPreview>;
 async function refreshStatement(
   context: CreditCardReconciliationSessionContext, sessionId: number, input: RefreshInput
-) {
+): Promise<RefreshPreview | Awaited<ReturnType<typeof buildWorkspace>>> {
   const saved = await prisma.$transaction(async tx => {
     const session = await loadScopedSession(tx, context, sessionId);
     assertRefreshAllowed(session, input);
@@ -1951,7 +1993,8 @@ async function refreshStatement(
   });
 
   // Read the provider again on confirmation, always outside the database
-  // locks. The client cannot supply a different bill or a bank snapshot.
+  // locks. An official bill is immutable once selected. Promotion is bound to
+  // the same account, billing period, revision and evidence the user reviewed.
   const source = await readRefreshSource(context, saved, input);
   const fileHash = sha256(source.fileData);
   const unchanged = fileHash === saved.fileHash;
@@ -1980,6 +2023,16 @@ async function refreshStatement(
       throw refreshConflict();
     }
     const previousTotal = (session.statementSnapshot as { totalAmount: string }).totalAmount;
+    if (input.sourceType === 'OPEN_FINANCE' && incoming) {
+      if (source.openFinanceBillKey) {
+        const other = await tx.creditCardReconciliationSession.findFirst({
+          where: { id: { not: session.id }, openFinanceBillKey: source.openFinanceBillKey }, select: { id: true }
+        });
+        if (other) throw new OpenFinanceError('Esta fatura do banco já está em outra conciliação.', 409);
+      } else {
+        await assertAvailableMovements(tx, context.accountId, session.id, input.provisionalItemKeys ?? []);
+      }
+    }
     const plan = incoming
       ? await prepareRefreshPlan(tx, context, session, incoming, source)
       : {
@@ -2003,7 +2056,12 @@ async function refreshStatement(
         await saveRefresh(tx, context, session, source, fileHash, plan.preview, plan);
       }
     }
-    return { previewToken, unchanged, previousTotal, total, summary, changes };
+    const unavailable = source.openFinanceBillKey === null
+      ? (plan.preview?.items ?? session.items.map(item => item.snapshot as unknown as ReconciliationPreviewItem))
+        .filter(item => item.openFinance?.unavailable)
+        .map(item => ({ id: item.id, description: item.sourceDescription, date: item.purchaseDate, amount: item.amount }))
+      : undefined;
+    return { previewToken, unchanged, previousTotal, total, summary, changes, unavailable };
   }, { timeout: 120000, maxWait: 10000 });
   return input.previewToken === undefined ? review : buildWorkspace(context, sessionId);
 }
@@ -2035,7 +2093,9 @@ export default class CreditCardReconciliationSessionService {
     checkSessionOwner(context, preflight);
     const { fileData, fileName, openFinanceAccountKey, openFinanceBillKey } =
       input.sourceType === 'OPEN_FINANCE'
-        ? await fetchCardSnapshot(context, input.billKey)
+        ? 'billKey' in input ? await fetchCardSnapshot(context, input.billKey)
+          : await fetchProvisionalSnapshot(context, input.provisionalItemKeys,
+            input.targetReferenceYear, input.targetReferenceMonth)
         : { fileData: decodeFile(input.fileBase64), fileName: input.fileName,
             openFinanceAccountKey: null, openFinanceBillKey: null };
     const fileHash = sha256(fileData);
@@ -2109,6 +2169,9 @@ export default class CreditCardReconciliationSessionService {
         });
 
         checkSessionOwner(context, current);
+        if (input.sourceType === 'OPEN_FINANCE' && !openFinanceBillKey) {
+          await assertAvailableMovements(tx, context.accountId, current?.id, preview.items.map(item => item.id));
+        }
         if (!current) {
           const lockedPreview = await rebuildPreviewUnderLock(tx);
           const itemRecords = buildInitialItemRecords(lockedPreview, context.userId);
@@ -2458,7 +2521,7 @@ export default class CreditCardReconciliationSessionService {
 
     let result: ReconciliationCommitResult;
     try {
-      await verifyCardSnapshot(context, claimed);
+      await verifyCardSnapshot(context, claimed, selectedItems.map(item => item.itemId));
       result = await prisma.$transaction(async (tx) => {
         const current = await loadScopedSession(tx, context, sessionId);
         await lockMutationTarget(tx, context, current);
@@ -2531,6 +2594,17 @@ export default class CreditCardReconciliationSessionService {
           tx
         );
         assertPersistedPreviewIdentity(session, allPersistedItems, revalidatedPreview);
+        if (session.sourceType === 'OPEN_FINANCE') {
+          const previous = await previousDecisions(tx, context.companyId, session, revalidatedPreview.items);
+          if (selectedItems.some(selection => {
+            const view = previous.get(selection.itemId)?.view;
+            const retryFixed = selection.action === 'LINK_FIXED' && view?.retryFixedTransactionId &&
+              selection.fixedTransactionId === view.retryFixedTransactionId;
+            return view?.blockImport && !retryFixed;
+          })) {
+            throw new OpenFinanceError('Compra já conferida em outra versão da fatura. Revise o vínculo anterior antes de importar.', 409);
+          }
+        }
         const revalidatedProjection = await projectPreviewForWorkspace(
           context,
           { ...session, items: allPersistedItems },
@@ -2780,7 +2854,8 @@ export default class CreditCardReconciliationSessionService {
     await prisma.$transaction(async (tx) => {
       const session = await loadScopedSession(tx, context, sessionId);
       await lockMutationTarget(tx, context, session);
-      if (session.openFinanceAccountKey && input.decision === 'CONFIRM_EXISTING') {
+      const reviewPrevious = input.decision === 'TRANSFER_PREVIOUS' || input.decision === 'REVIEW_DISTINCT';
+      if (session.openFinanceAccountKey && (input.decision === 'CONFIRM_EXISTING' || reviewPrevious)) {
         await validateCardLink(context, tx, session.openFinanceAccountKey);
       }
       assertExpectedRevision(session, input.expectedRevision);
@@ -2811,6 +2886,40 @@ export default class CreditCardReconciliationSessionService {
         );
       }
 
+      const snapshot = item.snapshot as unknown as ReconciliationPreviewItem;
+      if (snapshot.openFinance?.unavailable && (input.decision === 'CONFIRM_EXISTING' || reviewPrevious)) {
+        throw new OpenFinanceError('Esta compra não está mais disponível. Atualize a fatura antes de vincular.', 409);
+      }
+      let transferred: { sourceItemId: string; transactionIds: number[]; resolution: string } | undefined;
+      let distinctReviewKey: string | undefined;
+      const previousForItem = async () => {
+        const rows = await tx.creditCardReconciliationItem.findMany({
+          where: { sessionId }, select: { snapshot: true }
+        });
+        const previous = await previousDecisions(tx, context.companyId, session,
+          rows.map(row => row.snapshot as unknown as ReconciliationPreviewItem));
+        return previous.get(sourceItemId);
+      };
+      if (reviewPrevious) {
+        if (!session.openFinanceBillKey || item.resolution !== 'PENDING' || !input.previousDecisionToken) {
+          throw new OpenFinanceError('A transferência exige uma decisão válida e uma fatura definitiva.', 409);
+        }
+        const candidate = await previousForItem();
+        if (input.decision === 'REVIEW_DISTINCT' && candidate?.view.allowDistinct &&
+            candidate.view.token === input.previousDecisionToken) {
+          distinctReviewKey = candidate.reviewKey;
+        } else if (input.decision === 'TRANSFER_PREVIOUS') {
+          transferred = candidate?.decisions?.get(input.previousDecisionToken);
+        }
+        if (!distinctReviewKey && !transferred) {
+          throw new OpenFinanceError('A decisão anterior mudou. Consulte novamente a conciliação.', 409);
+        }
+      } else if (session.sourceType === 'OPEN_FINANCE' && input.decision === 'CONFIRM_EXISTING') {
+        await assertAvailableMovements(tx, context.accountId, session.id, [sourceItemId]);
+        if (provisional(session) && (await previousForItem())?.view.blockConfirmation) {
+          throw new OpenFinanceError('Confira a compra na fatura definitiva antes de vincular.', 409);
+        }
+      }
       if (input.decision === 'RESTORE') {
         if (item.resolution !== CreditCardReconciliationItemResolution.IGNORED) {
           throw new CreditCardReconciliationSessionError(
@@ -2852,9 +2961,11 @@ export default class CreditCardReconciliationSessionService {
           : null;
 
       let transactions: any[] = [];
-      if (input.decision === 'CONFIRM_EXISTING') {
-        const transactionIds = Array.from(new Set(input.transactionIds || []));
-        const snapshot = item.snapshot as unknown as ReconciliationPreviewItem;
+      const confirmExisting = input.decision === 'CONFIRM_EXISTING' ||
+        (transferred && transferred.resolution !== 'IGNORED');
+      if (confirmExisting) {
+        const transactionIds = Array.from(new Set(transferred?.transactionIds ?? input.transactionIds ?? []));
+        if (!transactionIds.length) throw new OpenFinanceError('O vínculo anterior não está mais disponível.', 409);
         if (session.sourceType === 'OPEN_FINANCE' && !snapshot.canImport && !snapshot.canImportAsCredit) {
           throw new OpenFinanceError('Este lançamento é apenas informativo.', 409);
         }
@@ -2874,7 +2985,8 @@ export default class CreditCardReconciliationSessionService {
             companyId: context.companyId,
             ...accountAndTypeWhere,
             ...(session.sourceType === 'OPEN_FINANCE' && {
-              OR: [{ openFinanceCardMovementKey: null }, { openFinanceCardMovementKey: item.sourceItemId }]
+              OR: [{ openFinanceCardMovementKey: null },
+                { openFinanceCardMovementKey: { in: [item.sourceItemId, ...(transferred ? [transferred.sourceItemId] : [])] } }]
             }),
             status: { not: TransactionStatus.CANCELED },
             archivedAt: null,
@@ -2906,6 +3018,15 @@ export default class CreditCardReconciliationSessionService {
             { currentRevision: session.revision, currentSessionId: session.id }
           );
         }
+        // Only an explicit transfer may replace the imported movement's
+        // deduplication key. It must survive even if the session is reset.
+        if (transferred && transferred.sourceItemId !== item.sourceItemId) {
+          await tx.financialTransaction.updateMany({
+            where: { companyId: context.companyId, id: { in: transactionIds },
+              openFinanceCardMovementKey: transferred.sourceItemId },
+            data: { openFinanceCardMovementKey: item.sourceItemId }
+          });
+        }
       }
 
       const updated = await tx.creditCardReconciliationSession.updateMany({
@@ -2926,6 +3047,14 @@ export default class CreditCardReconciliationSessionService {
         );
       }
 
+      if (distinctReviewKey) {
+        // Acknowledging a distinct purchase never imports or resolves it.
+        await tx.creditCardReconciliationEvent.create({
+          data: { sessionId, itemId: item.id, userId: context.userId, action: 'REVIEW_DISTINCT',
+            details: { reviewKey: distinctReviewKey } }
+        });
+        return;
+      }
       if (input.decision === 'RESTORE') {
         await tx.creditCardReconciliationItemTransaction.deleteMany({ where: { itemId: item.id } });
         await tx.creditCardReconciliationItem.update({
@@ -2952,7 +3081,7 @@ export default class CreditCardReconciliationSessionService {
           }
         });
       } else {
-        const resolution = input.decision === 'IGNORE'
+        const resolution = input.decision === 'IGNORE' || transferred?.resolution === 'IGNORED'
           ? CreditCardReconciliationItemResolution.IGNORED
           : CreditCardReconciliationItemResolution.CONFIRMED_EXISTING;
         const resolvedAt = new Date();
@@ -2975,7 +3104,7 @@ export default class CreditCardReconciliationSessionService {
             }
           });
         }
-        if (input.decision === 'CONFIRM_EXISTING' && transactions.length === 1) {
+        if (confirmExisting && transactions.length === 1) {
           await recordCreditCardDescriptionHistory(
             tx, session.sourceType, item.id, item.snapshot as unknown as ReconciliationPreviewItem,
             transactions[0], resolvedAt
@@ -2991,7 +3120,8 @@ export default class CreditCardReconciliationSessionService {
           action: input.decision,
           details: automaticMatchSuppression
             ? asJson(automaticMatchSuppression)
-            : asJson({ transactionIds: transactions.map((transaction) => transaction.id) })
+            : asJson({ transactionIds: transactions.map((transaction) => transaction.id),
+              ...(transferred && { previousSourceItemId: transferred.sourceItemId, previousResolution: transferred.resolution }) })
         }
       });
     }).catch((error) => {
@@ -3026,6 +3156,9 @@ export default class CreditCardReconciliationSessionService {
       }
 
       if (nextStatus === CreditCardReconciliationSessionStatus.COMPLETED) {
+        if (provisional(session)) {
+          throw new OpenFinanceError('Atualize a conciliação provisória com a fatura definitiva antes de concluir.', 409);
+        }
         const items = await tx.creditCardReconciliationItem.findMany({
           where: { sessionId },
           select: { resolution: true, snapshot: true }

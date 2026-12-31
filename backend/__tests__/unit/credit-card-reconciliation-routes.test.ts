@@ -40,7 +40,9 @@ describe('credit-card reconciliation session route validation boundaries', () =>
     const bank = { sourceType: 'OPEN_FINANCE' };
     const previewToken = 'a'.repeat(64);
 
-    it.each([bank, file, { ...bank, previewToken }, { ...file, previewToken }])(
+    it.each([bank, file, { ...bank, previewToken }, { ...file, previewToken },
+      { ...bank, billKey: 'b'.repeat(64) }, { ...bank, provisionalItemKeys: [] },
+      { ...bank, previewToken, provisionalItemKeys: ['c'.repeat(64)] }])(
       'takes only the authorized target and the review input for %j',
       (input) => {
         const req: any = {
@@ -57,7 +59,9 @@ describe('credit-card reconciliation session route validation boundaries', () =>
     );
 
     it.each([
-      { ...bank, billKey: 'b'.repeat(64) },
+      { ...bank, billKey: 'b'.repeat(64), provisionalItemKeys: [] },
+      { ...bank, provisionalItemKeys: ['a'.repeat(64), 'a'.repeat(64)] },
+      { ...bank, billKey: 'invalid' },
       { ...bank, fileName: 'fake.json', fileBase64: 'YQ==' },
       { ...bank, movements: [] },
       { ...file, targetReferenceMonth: 7 },
@@ -114,6 +118,40 @@ describe('credit-card reconciliation session route validation boundaries', () =>
     };
     const next = jest.fn();
     validate(req, responseDouble(), next);
+    expect(next).toHaveBeenCalledTimes(accepted ? 1 : 0);
+  });
+  it.each([
+    [{ provisionalItemKeys: ['a'.repeat(64)] }, true],
+    [{ provisionalItemKeys: [] }, false],
+    [{ provisionalItemKeys: ['invalid'] }, false],
+    [{ provisionalItemKeys: ['a'.repeat(64), 'a'.repeat(64)] }, false],
+    [{ provisionalItemKeys: ['a'.repeat(64)], billKey: 'b'.repeat(64) }, false],
+    [{ provisionalItemKeys: ['a'.repeat(64)], totalAmount: '1.00' }, false],
+    [{}, false]
+  ])('accepts only a non-empty selection of unique unassigned keys for provisional start %j', (payload, accepted) => {
+    const req = {
+      method: 'POST', params: { accountId: '12' }, query: {},
+      body: { sourceType: 'OPEN_FINANCE', targetReferenceYear: 2026, targetReferenceMonth: 8, ...payload }
+    };
+    const next = jest.fn();
+    validationMiddleware('/credit-cards/:accountId/reconciliation/sessions', 'post')(req, responseDouble(), next);
+    expect(next).toHaveBeenCalledTimes(accepted ? 1 : 0);
+  });
+  it.each([
+    [{ decision: 'TRANSFER_PREVIOUS', previousDecisionToken: 'c'.repeat(64) }, true],
+    [{ decision: 'REVIEW_DISTINCT', previousDecisionToken: 'c'.repeat(64) }, true],
+    [{ decision: 'TRANSFER_PREVIOUS' }, false],
+    [{ decision: 'REVIEW_DISTINCT', previousDecisionToken: 'no' }, false],
+    [{ decision: 'TRANSFER_PREVIOUS', previousDecisionToken: 'c'.repeat(64), transactionIds: [5] }, false],
+    [{ decision: 'IGNORE', previousDecisionToken: 'c'.repeat(64) }, false]
+  ])('requires a review token and rejects client-supplied transfer targets %j', (payload, accepted) => {
+    const req = {
+      method: 'POST', params: { accountId: '12', sessionId: '34', itemId: 'bank-item' }, query: {},
+      body: { expectedRevision: 3, ...payload }
+    };
+    const next = jest.fn();
+    validationMiddleware('/credit-cards/:accountId/reconciliation/sessions/:sessionId/items/:itemId/decision',
+      'post')(req, responseDouble(), next);
     expect(next).toHaveBeenCalledTimes(accepted ? 1 : 0);
   });
   it('blocks the mutable legacy commit endpoint', async () => {

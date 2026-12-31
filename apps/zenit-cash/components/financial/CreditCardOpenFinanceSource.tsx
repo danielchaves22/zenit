@@ -18,6 +18,8 @@ export interface OpenFinanceBills {
   maskedNumber: string | null;
   bills: OpenFinanceBill[];
   unassigned?: Array<{
+    key: string;
+    assignedReference?: string;
     date: string;
     description: string;
     amount: string;
@@ -27,9 +29,63 @@ export interface OpenFinanceBills {
 
 const currency = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 
+export async function getOpenFinanceBills(accountId: number, signal: AbortSignal) {
+  const { data } = await api.get<OpenFinanceBills>(`${openFinanceAccountPath(accountId)}/bills`, { signal });
+  return data;
+}
+
+export function UnassignedMovements({
+  entries, selected, onChange, disabled
+}: {
+  entries: NonNullable<OpenFinanceBills['unassigned']>;
+  selected: string[];
+  onChange: (keys: string[]) => void;
+  disabled?: boolean;
+}) {
+  const chosen = new Set(selected);
+  const subtotal = entries.reduce((sum, entry) => (
+    chosen.has(entry.key) ? sum + Math.round(Number(entry.amount) * 100) : sum
+  ), 0);
+  return (
+    <>
+      <ul aria-label="Lançamentos sem fatura" className="max-h-64 divide-y divide-border overflow-y-auto">
+        {entries.map((entry, index) => (
+          <li key={entry.key || index}>
+            <label className={`flex items-start gap-2 px-3 py-2 ${chosen.has(entry.key) ? 'bg-accent/10' : ''} ${disabled || entry.assignedReference ? 'cursor-default' : 'cursor-pointer hover:bg-elevated'}`}>
+              <input
+                type="checkbox"
+                className="mt-1 shrink-0 rounded border-border-strong text-accent focus:ring-accent"
+                checked={chosen.has(entry.key)}
+                disabled={disabled || !entry.key || Boolean(entry.assignedReference)}
+                onChange={event => onChange(event.target.checked
+                  ? [...selected, entry.key] : selected.filter(key => key !== entry.key))}
+              />
+              <span className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-2 text-text">
+                <span className="min-w-0 flex-1 basis-32 break-words">
+                  <span>{entry.description}</span>
+                  <span className="block text-xs text-text-muted">
+                    {formatCalendarDate(entry.date)} · {entry.status === 'POSTED' ? 'Efetivado' : 'Pendente'}
+                  </span>
+                  {entry.assignedReference && (
+                    <span className="block text-xs text-tone-amber">Em conciliação de {entry.assignedReference}</span>
+                  )}
+                </span>
+                <span className="font-medium">{currency.format(Number(entry.amount))}</span>
+              </span>
+            </label>
+          </li>
+        ))}
+      </ul>
+      <div role="status" className="border-t border-border px-3 py-2 text-xs font-medium text-text">
+        {selected.length === 1 ? '1 selecionado' : `${selected.length} selecionados`} · {currency.format(subtotal / 100)}
+      </div>
+    </>
+  );
+}
+
 export function CreditCardOpenFinanceSource({
   accountId, link, available, loadError, retry, disabled, data, billKey, onLoad, onSelect, canUse,
-  loading, setLoading
+  loading, setLoading, provisionalItemKeys, onSelectProvisional
 }: {
   accountId: number;
   link?: OpenFinanceLink;
@@ -41,6 +97,8 @@ export function CreditCardOpenFinanceSource({
   setLoading: (value: boolean) => void;
   data: OpenFinanceBills | null;
   billKey: string;
+  provisionalItemKeys: string[];
+  onSelectProvisional: (keys: string[]) => void;
   onLoad: (data: OpenFinanceBills) => void;
   onSelect: (bill: OpenFinanceBill | undefined) => void;
   canUse: (bill: OpenFinanceBill) => boolean;
@@ -59,9 +117,7 @@ export function CreditCardOpenFinanceSource({
     setLoading(true);
     setError('');
     try {
-      const { data: result } = await api.get<OpenFinanceBills>(
-        `${openFinanceAccountPath(accountId)}/bills`, { signal: controller.signal }
-      );
+      const result = await getOpenFinanceBills(accountId, controller.signal);
       if (!controller.signal.aborted) onLoad(result);
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -135,21 +191,11 @@ export function CreditCardOpenFinanceSource({
             Sem fatura identificada ({unassigned.length})
           </summary>
           <p className="px-3 pb-2 text-xs text-text-muted">
-            Últimos 60 dias. Estes lançamentos ficam disponíveis só para consulta até o banco informar a fatura.
+            Para iniciar uma conciliação provisória, marque as compras e confira a fatura no Cash.
+            Os últimos 60 dias podem incluir mais de uma fatura.
           </p>
-          <ul aria-label="Lançamentos sem fatura" className="max-h-56 divide-y divide-border overflow-y-auto">
-            {unassigned.map((entry, index) => (
-              <li key={index} className="flex items-start justify-between gap-2 px-3 py-2">
-                <div className="min-w-0">
-                  <div className="break-words text-text">{entry.description}</div>
-                  <div className="text-xs text-text-muted">
-                    {formatCalendarDate(entry.date)} · {entry.status === 'POSTED' ? 'Efetivado' : 'Pendente'}
-                  </div>
-                </div>
-                <span className="shrink-0 text-text">{currency.format(Number(entry.amount))}</span>
-              </li>
-            ))}
-          </ul>
+          <UnassignedMovements entries={unassigned} selected={provisionalItemKeys}
+            onChange={onSelectProvisional} disabled={disabled || loading} />
         </details>
       )}
     </div>

@@ -296,7 +296,7 @@ export class PluggyClient {
   }
 
   // The caller matches an opaque Cash key against this account's own bills.
-  // Without a selection we only expose recent activity without a bill, for reference.
+  // Without a selected bill, return only recent activity eligible for provisional review.
   async getCardStatement(accountId: string, itemId: string, selectBill?: (bill: PluggyBill) => boolean) {
     const { headers, item } = await this.account(accountId, itemId, 'CREDIT');
     checkTransactions(item);

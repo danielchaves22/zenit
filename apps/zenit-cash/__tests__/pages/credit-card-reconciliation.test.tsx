@@ -720,7 +720,7 @@ describe('CreditCardReconciliationPage comparison views', () => {
     const bills = {
       bankName: 'Nubank', maskedNumber: '•••• 1234',
       bills: [{ key: 'f'.repeat(64), dueDate: '2026-09-18', totalAmount: '365.20' }],
-      unassigned: [{ date: '2026-09-20', amount: '45.20', description: 'Compra sem identificação de fatura', status: 'PENDING' }]
+      unassigned: [{ key: 'a'.repeat(64), date: '2026-09-20', amount: '45.20', description: 'Compra sem identificação de fatura', status: 'PENDING' }]
     }
     const bankItem = {
       ...previewItems[0], reason: 'EXACT', status: 'SIMILAR', operationalMatchState: 'UNCONFIRMED',
@@ -797,6 +797,61 @@ describe('CreditCardReconciliationPage comparison views', () => {
       await user.click(screen.getByRole('button', { name: 'Resumo da conferência de valores' }))
       expect(screen.getByText('Total comparável do Open Finance')).toBeVisible()
       expect(screen.queryByRole('button', { name: /Solicitar parecer da IA/ })).not.toBeInTheDocument()
+    })
+
+    it('inicia uma provisória apenas com os itens escolhidos e impede concluir até a fatura definitiva', async () => {
+      const user = setup({ empty: true })
+      const movement = bills.unassigned[0]
+      const provisional = buildWorkspace({
+        sourcePreview: {
+          ...sourcePreview,
+          statement: { ...sourcePreview.statement, openFinance: { provisional: true }, totalAmount: movement.amount },
+          items: [{ ...bankItem, id: movement.key }]
+        },
+        resolutions: { [movement.key]: 'IGNORED' }
+      })
+      provisional.session.sourceType = 'OPEN_FINANCE'
+      vi.mocked(api.post).mockResolvedValueOnce({ data: provisional })
+      await user.click(await screen.findByRole('button', { name: 'Consultar Open Finance' }))
+      await user.click(await screen.findByText('Sem fatura identificada (1)'))
+      const checkbox = screen.getByRole('checkbox', { name: /Compra sem identificação/ })
+      expect(checkbox).not.toBeChecked()
+      await user.click(checkbox)
+      expect(screen.getByText(/1 selecionado .*45,20/)).toBeVisible()
+      expect(api.post).not.toHaveBeenCalled()
+      await user.click(screen.getByRole('button', { name: 'Iniciar provisória' }))
+      expect(api.post).toHaveBeenCalledExactlyOnceWith('/financial/credit-cards/1/reconciliation/sessions', {
+        sourceType: 'OPEN_FINANCE', provisionalItemKeys: [movement.key], targetReferenceYear: 2026, targetReferenceMonth: 9
+      })
+      const summary = within(await screen.findByRole('region', { name: 'Resumo da fatura em conciliação' }))
+      expect(summary.getByText('Provisória')).toBeVisible()
+      expect(summary.getByText('Total parcial')).toBeVisible()
+      expect(summary.getByText(/45,20/)).toBeVisible()
+      expect(summary.getByRole('button', { name: 'Concluir' })).toBeDisabled()
+      expect(summary.getByRole('button', { name: 'Atualizar fatura' })).toBeEnabled()
+      await user.click(screen.getByRole('button', { name: 'Escolher outra fatura' }))
+      await user.click(screen.getByText('Sem fatura identificada (1)'))
+      await user.click(screen.getByRole('checkbox', { name: /Compra sem identificação/ }))
+      expect(screen.getByRole('button', { name: 'Iniciar provisória' })).toBeDisabled()
+      expect(screen.getByText(/Esta referência já tem uma provisória/)).toBeVisible()
+    })
+
+    it('separa a seleção provisória da definitiva e limpa a marcação ao consultar novamente', async () => {
+      const user = setup()
+      await user.click(await screen.findByRole('button', { name: 'Consultar Open Finance' }))
+      await user.click(await screen.findByText('Sem fatura identificada (1)'))
+      const checkbox = screen.getByRole('checkbox', { name: /Compra sem identificação/ })
+      const origin = screen.getByRole('combobox', { name: 'Fatura no Open Finance' })
+      await user.click(checkbox)
+      await user.selectOptions(origin, bills.bills[0].key)
+      expect(checkbox).not.toBeChecked()
+      expect(screen.getByRole('button', { name: 'Analisar fatura' })).toBeEnabled()
+      await user.click(checkbox)
+      expect(origin).toHaveValue('')
+      await user.click(screen.getByRole('button', { name: 'Atualizar faturas' }))
+      await waitFor(() => expect(checkbox).not.toBeChecked())
+      expect(screen.getByRole('button', { name: 'Analisar fatura' })).toBeDisabled()
+      expect(api.post).not.toHaveBeenCalled()
     })
 
     it.each([false, true])('sugere a categoria mais usada com a descrição sem importar o item (histórico local %s)', async (local) => {
@@ -2082,6 +2137,206 @@ describe('CreditCardReconciliationPage comparison views', () => {
       await user.click(button)
       return user
     }
+
+    const provisionalBill = { key: 'f'.repeat(64), dueDate: '2026-09-18', totalAmount: '417.45' }
+    const movement = { key: 'a'.repeat(64), date: '2026-09-03', amount: '25.00', description: 'Compra nova', status: 'PENDING' }
+    const bankData = {
+      bankName: 'Nubank', maskedNumber: '•••• 1234',
+      bills: [provisionalBill, { ...provisionalBill, key: 'b'.repeat(64), dueDate: '2026-10-18' }],
+      unassigned: [
+        movement,
+        { ...movement, key: 'bank-market', description: 'Compra da provisória atual' },
+        { ...movement, key: 'b'.repeat(64), description: 'Outra competência', assignedReference: '08/2026' }
+      ]
+    }
+
+    function bankWorkspace(provisional = true, revision = 4) {
+      const saved = buildWorkspace({ revision, sourcePreview: {
+        ...preview,
+        statement: { ...preview.statement, sourceType: 'OPEN_FINANCE', openFinance: provisional
+          ? { provisional: true, unavailableCount: 1 } : { billKey: provisionalBill.key } },
+        items: [
+          { ...previewItems[0], openFinance: {} },
+          { ...previewItems[5], openFinance: { unavailable: provisional } }
+        ]
+      } })
+      saved.session.sourceType = 'OPEN_FINANCE'
+      return saved
+    }
+
+    async function resumeBank(saved = bankWorkspace()) {
+      const get = vi.mocked(api.get).getMockImplementation()!
+      vi.mocked(api.get).mockImplementation((path: string) => {
+        if (path.endsWith('/sessions/2026/9')) return Promise.resolve({ data: saved })
+        if (path.endsWith('/accounts/1/bills')) return Promise.resolve({ data: bankData })
+        return get(path)
+      })
+      const user = userEvent.setup()
+      render(<CreditCardReconciliationPage />)
+      await waitFor(() => expect(screen.getByRole('button', refresh)).toBeEnabled())
+      return user
+    }
+
+    it('mantém compras indisponíveis visíveis e não permite importar ou vincular sem confirmação do banco', async () => {
+      await resumeBank()
+      expect(screen.getByText(/continuam no total parcial · 1/)).toBeVisible()
+      const absent = within(screen.getByText(/O banco deixou de listar/).closest('section')!)
+      expect(absent.getByRole('checkbox')).toBeDisabled()
+      expect(absent.queryByRole('button', { name: 'Importar este item' })).not.toBeInTheDocument()
+      expect(absent.queryByRole('combobox', { name: /Selecionar contraparte/ })).not.toBeInTheDocument()
+      expect(api.post).not.toHaveBeenCalled()
+    })
+
+    it.each([true, false])('compara a provisória com seleção de compra adicional (%s) e só confirma com os mesmos dados', async selected => {
+      const user = await resumeBank()
+      const updated = bankWorkspace(true, 5)
+      vi.mocked(api.post).mockResolvedValueOnce({ data: { ...comparison, unavailable: [row] } })
+        .mockResolvedValueOnce({ data: updated })
+      await user.click(screen.getByRole('button', refresh))
+      const dialog = within(screen.getByRole('dialog', refresh))
+      const next = await dialog.findByRole('checkbox', { name: /Compra nova/ })
+      expect(next).not.toBeChecked()
+      expect(dialog.getByRole('checkbox', { name: /Outra competência/ })).toBeDisabled()
+      expect(dialog.queryByText('Compra da provisória atual')).not.toBeInTheDocument()
+      if (selected) await user.click(next)
+      expect(api.post).not.toHaveBeenCalled()
+      await user.click(dialog.getByRole('button', { name: 'Comparar' }))
+      const payload = { sourceType: 'OPEN_FINANCE', expectedRevision: 4, provisionalItemKeys: selected ? [movement.key] : [] }
+      expect(api.post).toHaveBeenCalledExactlyOnceWith(url, payload, { signal: expect.any(AbortSignal) })
+      expect(await dialog.findByText(/continuam no total parcial até/)).toBeVisible()
+      await user.click(dialog.getByRole('button', confirm))
+      expect(api.post).toHaveBeenLastCalledWith(url, { ...payload, previewToken: comparison.previewToken }, { signal: expect.any(AbortSignal) })
+      expect(screen.getByText('Provisória')).toBeVisible()
+    })
+
+    it('promove à definitiva apenas para o vencimento compatível e após confirmação explícita', async () => {
+      const user = await resumeBank()
+      const official = bankWorkspace(false, 5)
+      vi.mocked(api.post).mockResolvedValueOnce({ data: comparison }).mockResolvedValueOnce({ data: official })
+      await user.click(screen.getByRole('button', refresh))
+      const dialog = within(screen.getByRole('dialog', refresh))
+      const origin = await dialog.findByRole('combobox', { name: 'Origem da atualização' })
+      expect(origin).toHaveValue('')
+      expect(dialog.queryByRole('option', { name: /18\/10\/2026/ })).not.toBeInTheDocument()
+      await user.click(dialog.getByRole('checkbox', { name: /Compra nova/ }))
+      await user.selectOptions(origin, provisionalBill.key)
+      expect(dialog.queryByRole('checkbox')).not.toBeInTheDocument()
+      await user.click(dialog.getByRole('button', { name: 'Comparar' }))
+      const payload = { sourceType: 'OPEN_FINANCE', expectedRevision: 4, billKey: provisionalBill.key }
+      expect(api.post).toHaveBeenCalledExactlyOnceWith(url, payload, { signal: expect.any(AbortSignal) })
+      expect(await dialog.findByText(/outro identificador exige nova confirmação/)).toBeVisible()
+      expect(dialog.getByText(/Da provisória para a fatura definitiva/)).toBeVisible()
+      await user.click(dialog.getByRole('button', { name: 'Usar fatura definitiva' }))
+      expect(api.post).toHaveBeenLastCalledWith(url, { ...payload, previewToken: comparison.previewToken }, { signal: expect.any(AbortSignal) })
+      expect(screen.queryByText('Provisória')).not.toBeInTheDocument()
+      expect(screen.getByText('Em andamento')).toBeVisible()
+    })
+
+    it('só transfere uma decisão compatível por solicitação expressa com o token do movimento', async () => {
+      const saved = bankWorkspace(false)
+      const previous = { reference: '08/2026', label: 'Compra vinculada', canTransfer: true, token: 'd'.repeat(64), blockImport: true }
+      saved.preview.items[1].previousDecision = previous
+      const user = await resumeBank(saved)
+      const source = screen.getByText(/Compra vinculada em 08\/2026/)
+      expect(source).toBeVisible()
+      expect(within(source.closest('section')!).queryByRole('button', { name: 'Importar este item' })).not.toBeInTheDocument()
+      expect(api.post).not.toHaveBeenCalled()
+      vi.mocked(api.post).mockResolvedValueOnce({ data: bankWorkspace(false, 5) })
+      await user.click(screen.getByRole('button', { name: 'Transferir decisão de 08/2026' }))
+      expect(api.post).toHaveBeenCalledExactlyOnceWith('/financial/credit-cards/1/reconciliation/sessions/301/items/bank-pending/decision', {
+        decision: 'TRANSFER_PREVIOUS', previousDecisionToken: previous.token, expectedRevision: 4
+      })
+      expect(screen.queryByRole('button', { name: 'Transferir decisão de 08/2026' })).not.toBeInTheDocument()
+    })
+
+    const previousChoices = {
+      reference: '09/2026', label: 'Compras semelhantes', blockImport: true, canTransfer: true, allowDistinct: true,
+      token: 'c'.repeat(64),
+      choices: [{ token: 'a'.repeat(64), label: 'Café da manhã' }, { token: 'b'.repeat(64), label: 'Café da tarde' }]
+    }
+
+    it('impede vínculo duplicado nas duas visões enquanto a outra conciliação está ativa e permite ignorar', async () => {
+      const saved = bankWorkspace(false)
+      saved.preview.items[1].previousDecision = {
+        reference: '08/2026', label: 'Compra em outra conciliação', canTransfer: false,
+        blockImport: true, blockConfirmation: true, reason: 'Confira a fatura anterior.'
+      }
+      const user = await resumeBank(saved)
+      const blocked = within(screen.getByText('Pendente no arquivo').closest('section')!)
+      expect(blocked.getByText(/Confira a fatura anterior/)).toBeVisible()
+      expect(blocked.queryByRole('combobox', { name: /Selecionar contraparte/ })).not.toBeInTheDocument()
+      expect(blocked.getByRole('checkbox')).toBeDisabled()
+      expect(blocked.getByRole('button', { name: 'Ignorar' })).toBeEnabled()
+      await user.click(screen.getByRole('button', { name: 'Visualização lado a lado' }))
+      await user.click(getFileSelectionButton(screen.getByRole('region', { name: 'Itens do Open Finance' }), 'bank-pending', /Pendente no arquivo/))
+      const system = screen.getByRole('region', { name: 'Lançamentos da fatura no Zenit' })
+      expect(within(getZenitItem(system, 'transaction:502')).getByRole('button')).toBeDisabled()
+      expect(screen.queryByRole('button', { name: 'Confirmar correspondencia existente' })).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Ignorar item' })).toBeEnabled()
+      expect(api.post).not.toHaveBeenCalled()
+    })
+
+    it('exige escolha explícita entre compras semelhantes e descarta a escolha na próxima revisão', async () => {
+      const saved = bankWorkspace(false)
+      saved.preview.items[1].previousDecision = previousChoices
+      const user = await resumeBank(saved)
+      const selector = { name: 'Lançamento da provisória' }
+      const action = { name: 'Transferir decisão de 09/2026' }
+      const list = screen.getByRole('combobox', selector)
+      expect(list).toHaveValue('')
+      expect(screen.getByRole('button', action)).toBeDisabled()
+      await user.selectOptions(list, 'Café da tarde')
+      expect(api.post).not.toHaveBeenCalled()
+      const next = bankWorkspace(false, 5)
+      next.preview.items[1].previousDecision = { ...previousChoices, choices: [previousChoices.choices[1]] }
+      vi.mocked(api.post).mockResolvedValueOnce({ data: next })
+      await user.click(screen.getByRole('button', action))
+      expect(api.post).toHaveBeenCalledExactlyOnceWith('/financial/credit-cards/1/reconciliation/sessions/301/items/bank-pending/decision', {
+        decision: 'TRANSFER_PREVIOUS', previousDecisionToken: previousChoices.choices[1].token, expectedRevision: 4
+      })
+      expect(screen.getByRole('combobox', selector)).toHaveValue('')
+      expect(screen.getByRole('button', action)).toBeDisabled()
+    })
+
+    it('distingue outra compra com o token da revisão sem importar nem transferir a compra da lista', async () => {
+      const saved = bankWorkspace(false)
+      saved.preview.items[1].previousDecision = { ...previousChoices, choices: [previousChoices.choices[0]] }
+      const user = await resumeBank(saved)
+      expect(screen.getByRole('button', { name: /Transferir decisão/ })).toBeDisabled()
+      await user.selectOptions(screen.getByRole('combobox', { name: 'Lançamento da provisória' }), 'Café da manhã')
+      vi.mocked(api.post).mockResolvedValueOnce({ data: bankWorkspace(false, 5) })
+      await user.click(screen.getByRole('button', { name: 'É outra compra' }))
+      expect(api.post).toHaveBeenCalledExactlyOnceWith('/financial/credit-cards/1/reconciliation/sessions/301/items/bank-pending/decision', {
+        decision: 'REVIEW_DISTINCT', previousDecisionToken: previousChoices.token, expectedRevision: 4
+      })
+      expect(within(screen.getByText('Pendente no arquivo').closest('section')!).getByRole('checkbox')).toBeEnabled()
+    })
+
+    it('permite ajustar apenas a mesma fixa lançada quando o valor muda na definitiva', async () => {
+      const saved = bankWorkspace(false)
+      saved.preview.items[1].previousDecision = {
+        reference: '09/2026', label: 'Fixa anterior', canTransfer: false, blockImport: true, retryFixedTransactionId: 971
+      }
+      const fixed = {
+        ...targetInvoiceDetail.transactions[0], id: 971, amount: '26.00', type: 'EXPENSE',
+        description: 'Mensalidade lançada', recurringTransactionId: 93, occurrenceKey: '93:2026-09'
+      }
+      const other = { ...fixed, id: 972, recurringTransactionId: 94, occurrenceKey: '94:2026-09', description: 'Outra fixa' }
+      const get = vi.mocked(api.get).getMockImplementation()!
+      vi.mocked(api.get).mockImplementation((path: string) => path === '/financial/credit-card-invoices/101'
+        ? Promise.resolve({ data: { ...targetInvoiceDetail, transactions: [fixed, other] } }) : get(path))
+      const user = await resumeBank(saved)
+      const item = within(screen.getByText('Pendente no arquivo').closest('section')!)
+      expect(item.getByRole('checkbox')).toBeDisabled()
+      expect(item.queryByRole('option', { name: /Outra fixa/ })).not.toBeInTheDocument()
+      expect(item.getByRole('button', { name: /Vincular mantendo/ })).toBeEnabled()
+      vi.mocked(api.post).mockResolvedValueOnce({ data: bankWorkspace(false, 5) })
+      await user.click(item.getByRole('button', { name: /Ajustar de/ }))
+      expect(api.post).toHaveBeenCalledExactlyOnceWith('/financial/credit-cards/1/reconciliation/sessions/301/commit', {
+        expectedRevision: 4, selectedItems: [{ itemId: 'bank-pending', action: 'LINK_FIXED', applyStatementAmount: true,
+          fixedTemplateId: 93, occurrenceKey: '93:2026-09', fixedTransactionId: 971 }]
+      })
+    })
 
     it('compara o arquivo da mesma origem e confirma com o token da prévia e os mesmos bytes', async () => {
       const user = await resume()

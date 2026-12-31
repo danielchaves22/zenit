@@ -18,6 +18,7 @@ import BankReconciliationService from '../../src/services/bank-reconciliation.se
 import { normalizeDescription } from '../../src/services/bank-statement-parser';
 import { creditCardOfx } from '../fixtures/credit-card-ofx';
 import * as cardApi from '../../src/services/open-finance-card';
+import { PluggyClient, type PluggyBill, type PluggyCardMovement } from '../../src/services/pluggy-client';
 import { hash } from '../../src/services/bank-statement-parser';
 
 jest.mock('../../src/services/cache.service', () => ({
@@ -212,6 +213,371 @@ describe('Credit-card reconciliation persisted sessions', () => {
       }
       await prisma.cashOpenFinanceLink.deleteMany({ where: { companyId } });
       await prisma.cashOpenFinanceConnection.deleteMany({ where: { companyId } });
+    });
+
+    describe('provisional statements', () => {
+      const service = CreditCardReconciliationSessionService;
+      const target = { sourceType: input.sourceType, targetReferenceYear: 2026, targetReferenceMonth: 8 };
+      const shop: PluggyCardMovement = { ...purchase, status: 'PENDING', billId: null };
+      const cafe: PluggyCardMovement = {
+        ...shop, id: 'cafe', date: '2026-08-04', description: 'Café', amount: '9.00',
+        installmentNumber: null, totalInstallments: null, purchaseDate: null
+      };
+      const taxi: PluggyCardMovement = {
+        ...cafe, id: 'taxi', date: '2026-08-05', description: 'Táxi', amount: '23.00'
+      };
+      let unassigned: PluggyCardMovement[];
+      let bills: PluggyBill[];
+      let posted: PluggyCardMovement[];
+
+      // Keep the real list, selection, linkage and snapshot checks. Only the bank is simulated.
+      beforeEach(() => {
+        jest.mocked(cardApi.readCardBill).mockRestore();
+        unassigned = [shop, cafe, taxi];
+        bills = [];
+        posted = [];
+        jest.spyOn(PluggyClient.prototype, 'getCardStatement').mockImplementation(async (_card, _item, select) => {
+          const selected = select && bills.find(select);
+          const movements = select ? posted.filter(row => row.billId === selected?.id) : unassigned;
+          return { bills, selected, movements };
+        });
+      });
+
+      const list = () => cardApi.listCardBills({ ...context, role: 'ADMIN' });
+      const start = (...provisionalItemKeys: string[]) => service.start(context, { ...target, provisionalItemKeys });
+      const persisted = (id: number) => prisma.creditCardReconciliationSession.findUniqueOrThrow({ where: { id } });
+      const importItem = (itemId: string) => ({ itemId, description: 'Material de escritório', categoryId });
+
+      async function closeBill(month: number, rows: PluggyCardMovement[], totalAmount: string) {
+        const id = 'bill-' + month;
+        const dueDate = '2026-' + String(month).padStart(2, '0') + '-15';
+        bills.push({ id, dueDate, totalAmount });
+        posted.push(...rows.map(row => ({ ...row, status: 'POSTED' as const, billId: id })));
+        unassigned = unassigned.filter(row => !rows.some(other => row.id === other.id));
+        const { key: billKey } = (await list()).bills.find(b => b.dueDate === dueDate)!;
+        return { sourceType: target.sourceType, billKey };
+      }
+
+      it('starts with selected movements only and preserves the imported installment through both updates', async () => {
+        const [first, second, third] = (await list()).unassigned;
+        expect(first.key).toBe(hash(hash('card') + ':' + shop.id));
+        const { session, preview } = await start(first.key);
+        expect(preview.statement).toMatchObject({ openFinance: { provisional: true }, totalAmount: '47.00' });
+        expect(preview.items.map(row => row.id)).toEqual([first.key]);
+        expect(await persisted(session.id)).toMatchObject({ openFinanceBillKey: null, status: 'OPEN' });
+        expect((await list()).unassigned.map(row => row.assignedReference)).toEqual(['08/2026', undefined, undefined]);
+        expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(0);
+
+        const imported = await service.commit(context, session.id, session.revision, [importItem(first.key)]);
+        const saved = await prisma.creditCardReconciliationItem.findFirstOrThrow({
+          where: { sessionId: session.id, sourceItemId: first.key }, include: { transactions: true, descriptionHistory: true }
+        });
+        expect(saved.resolution).toBe('IMPORTED');
+        expect(saved.descriptionHistory?.sourceDescription).toBe(shop.description);
+        expect(imported.progress.pendingCount).toBe(0);
+        await expect(service.updateStatus(context, session.id, imported.session.revision, 'COMPLETED'))
+          .rejects.toThrow(/provisória|definitiva|oficial/i);
+
+        const add = {
+          sourceType: target.sourceType, expectedRevision: imported.session.revision, provisionalItemKeys: [second.key]
+        };
+        const draft = await service.refresh(context, session.id, add);
+        expect(draft.summary).toMatchObject({ preservedCount: 1, addedCount: 1, removedCount: 0 });
+        expect((await service.get(context, 2026, 8)).progress?.totalCount).toBe(1);
+        const updated = await service.refresh(context, session.id, { ...add, previewToken: draft.previewToken });
+        expect(updated.preview.items.map(row => row.id)).toEqual([first.key, second.key]);
+        expect(updated.progress).toMatchObject({ importedCount: 1, pendingCount: 1 });
+        const ignored = await service.decide(context, session.id, second.key, {
+          decision: 'IGNORE', expectedRevision: updated.session.revision
+        });
+
+        const official = await closeBill(8, [taxi, cafe, shop], '79.00');
+        const promote = { ...official, expectedRevision: ignored.session.revision };
+        const plan = await service.refresh(context, session.id, promote);
+        expect(plan.summary).toMatchObject({ preservedCount: 2, addedCount: 1, removedCount: 0 });
+        expect((await persisted(session.id)).openFinanceBillKey).toBeNull();
+        const confirm = { ...promote, previewToken: plan.previewToken };
+        posted[0] = { ...posted[0], amount: '23.01' };
+        await expect(service.refresh(context, session.id, confirm)).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+        posted[0] = { ...posted[0], amount: taxi.amount };
+        const result = await service.refresh(context, session.id, confirm);
+        expect(result.session.id).toBe(session.id);
+        expect(result.preview.statement.openFinance).toMatchObject({ billKey: official.billKey });
+        expect((await persisted(session.id)).openFinanceBillKey).toBe(official.billKey);
+        expect(result.preview.items.map(row => row.progress.resolution)).toEqual(['IMPORTED', 'IGNORED', 'PENDING']);
+        expect(await prisma.creditCardReconciliationItem.findUniqueOrThrow({
+          where: { id: saved.id }, include: { transactions: true, descriptionHistory: true }
+        })).toMatchObject({ sourceItemId: first.key, transactions: saved.transactions, descriptionHistory: saved.descriptionHistory });
+        await expect(service.refresh(context, session.id, confirm)).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+        const last = await service.decide(context, session.id, third.key, {
+          decision: 'IGNORE', expectedRevision: result.session.revision
+        });
+        const completed = await service.updateStatus(context, session.id, last.session.revision, 'COMPLETED');
+        expect(completed.session.status).toBe('COMPLETED');
+        expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(1);
+      }, 30000);
+
+      it('requires fresh selections from this owner and card, without reusing a purchase in a second month', async () => {
+        const [first, second] = (await list()).unassigned;
+        await expect(start()).rejects.toMatchObject({ status: 400 });
+        await expect(start(first.key, first.key)).rejects.toMatchObject({ status: 409 });
+        await expect(start(hash('other-card'))).rejects.toMatchObject({ status: 409 });
+        await expect(service.start({ ...context, userId: userId + 1 }, { ...target, provisionalItemKeys: [first.key] }))
+          .rejects.toMatchObject({ status: 403 });
+        expect(await prisma.creditCardReconciliationSession.count({ where: { accountId } })).toBe(0);
+        const { session } = await start(first.key);
+        const september = { ...target, targetReferenceMonth: 9 };
+        await expect(service.start(context, { ...september, provisionalItemKeys: [first.key] }))
+          .rejects.toMatchObject({ status: 409 });
+        const other = await service.start(context, { ...september, provisionalItemKeys: [second.key] });
+        await expect(service.refresh(context, other.session.id, {
+          sourceType: target.sourceType, expectedRevision: other.session.revision, provisionalItemKeys: [first.key]
+        })).rejects.toMatchObject({ status: 409 });
+        const wrongMonth = await closeBill(9, [cafe], '9.00');
+        await expect(service.refresh(context, session.id, { ...wrongMonth, expectedRevision: session.revision }))
+          .rejects.toThrow(/vencimento|referência/i);
+        await prisma.cashOpenFinanceLink.updateMany({ where: { accountId }, data: { remoteAccountId: 'other-card' } });
+        await expect(service.refresh(context, session.id, {
+          sourceType: target.sourceType, expectedRevision: session.revision, provisionalItemKeys: []
+        })).rejects.toMatchObject({ status: 409 });
+        expect(await persisted(session.id)).toMatchObject({ revision: session.revision, openFinanceBillKey: null });
+      });
+
+      it('reserves a movement only once when two provisional reviews start concurrently', async () => {
+        const [first] = (await list()).unassigned;
+        const results = await Promise.allSettled([8, 9].map(targetReferenceMonth =>
+          service.start(context, { ...target, targetReferenceMonth, provisionalItemKeys: [first.key] })
+        ));
+        expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+        expect(await prisma.creditCardReconciliationItem.count({
+          where: { session: { accountId }, sourceItemId: first.key }
+        })).toBe(1);
+      });
+
+      it('keeps missing provisional evidence, disallows its import and reopens a changed amount for review', async () => {
+        const [first, second] = (await list()).unassigned;
+        const { session } = await start(first.key, second.key);
+        const ignored = await service.decide(context, session.id, first.key, {
+          decision: 'IGNORE', expectedRevision: session.revision
+        });
+        const changed = { ...shop, amount: '49.00' };
+        unassigned = [changed];
+        const request = { sourceType: target.sourceType, expectedRevision: ignored.session.revision, provisionalItemKeys: [] };
+        const plan = await service.refresh(context, session.id, request);
+        expect(plan.changes).toContainEqual(expect.objectContaining({
+          kind: 'CHANGED', before: expect.objectContaining({ id: first.key, resolution: 'IGNORED' })
+        }));
+        const applied = await service.refresh(context, session.id, { ...request, previewToken: plan.previewToken });
+        expect(applied.preview.items).toHaveLength(2);
+        expect(applied.preview.items[0]).toMatchObject({ id: first.key, amount: '49', progress: { resolution: 'PENDING' } });
+        expect(applied.preview.items[1]).toMatchObject({ id: second.key, openFinance: { unavailable: true } });
+        await expect(service.commit(context, session.id, applied.session.revision, [importItem(second.key)]))
+          .rejects.toMatchObject({ status: 409 });
+        expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(0);
+      });
+
+      it('prevents confirmation in the official bill while the purchase is reserved in another provisional month', async () => {
+        const [, second] = (await list()).unassigned;
+        const august = await start(second.key);
+        const invoice = await prisma.creditCardInvoice.create({ data: {
+          accountId, referenceYear: 2026, referenceMonth: 9, status: 'OPEN', totalAmount: 9,
+          closingDate: new Date('2026-09-10T12:00:00Z'), dueDate: new Date('2026-09-15T12:00:00Z')
+        } });
+        const local = await prisma.financialTransaction.create({ data: {
+          companyId, categoryId, createdBy: userId, creditCardInvoiceId: invoice.id, fromAccountId: accountId,
+          description: cafe.description, amount: cafe.amount, date: new Date(cafe.date + 'T12:00:00Z'),
+          type: 'EXPENSE', status: 'COMPLETED'
+        } });
+        const september = await service.start(context, {
+          ...target, targetReferenceMonth: 9, ...await closeBill(9, [cafe], '9.00')
+        });
+        expect(september.preview.items[0]).toMatchObject({
+          id: second.key, progress: { resolution: 'PENDING' },
+          previousDecision: { reference: '08/2026', blockConfirmation: true, blockImport: true, canTransfer: false }
+        });
+        await expect(service.decide(context, september.session.id, second.key, {
+          decision: 'CONFIRM_EXISTING', expectedRevision: september.session.revision, transactionIds: [local.id]
+        })).rejects.toMatchObject({ status: 409 });
+        expect((await persisted(august.session.id)).revision).toBe(august.session.revision);
+        expect((await persisted(september.session.id)).revision).toBe(september.session.revision);
+        expect(await prisma.creditCardReconciliationItemTransaction.count({ where: { transactionId: local.id } })).toBe(0);
+      });
+
+      it('allows an explicit transfer of an ignored purchase that the bank posts to a different month', async () => {
+        const [first, second] = (await list()).unassigned;
+        const { session } = await start(first.key, second.key);
+        const ignored = await service.decide(context, session.id, second.key, {
+          decision: 'IGNORE', expectedRevision: session.revision
+        });
+        const request = { ...await closeBill(8, [shop], '47.00'), expectedRevision: ignored.session.revision };
+        const plan = await service.refresh(context, session.id, request);
+        expect(plan.summary.removedCount).toBe(1);
+        await service.refresh(context, session.id, { ...request, previewToken: plan.previewToken });
+        const september = await service.start(context, {
+          ...target, targetReferenceMonth: 9, ...await closeBill(9, [cafe], '9.00')
+        });
+        const row = september.preview.items[0];
+        expect(row).toMatchObject({
+          id: second.key, progress: { resolution: 'PENDING' },
+          previousDecision: { reference: '08/2026', canTransfer: true, token: expect.any(String) }
+        });
+        const decision = { decision: 'TRANSFER_PREVIOUS' as const, expectedRevision: september.session.revision };
+        await expect(service.decide(context, september.session.id, row.id, {
+          ...decision, previousDecisionToken: hash('invalid')
+        })).rejects.toMatchObject({ status: 409 });
+        const transferred = await service.decide(context, september.session.id, row.id, {
+          ...decision, previousDecisionToken: row.previousDecision!.token
+        });
+        expect(transferred.preview.items[0].progress.resolution).toBe('IGNORED');
+        expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(0);
+      });
+
+      it('blocks a duplicate when an imported purchase disappears and returns under a new provisional ID', async () => {
+        const [first] = (await list()).unassigned;
+        const { session } = await start(first.key);
+        const imported = await service.commit(context, session.id, session.revision, [importItem(first.key)]);
+        unassigned = [{ ...shop, id: 'new-id' }];
+        const [replacement] = (await list()).unassigned;
+        const request = {
+          sourceType: target.sourceType, expectedRevision: imported.session.revision, provisionalItemKeys: [replacement.key]
+        };
+        const { previewToken } = await service.refresh(context, session.id, request);
+        const updated = await service.refresh(context, session.id, { ...request, previewToken });
+        expect(updated.preview.items.find(row => row.id === first.key)).toMatchObject({
+          openFinance: { unavailable: true }, progress: { resolution: 'IMPORTED' }
+        });
+        expect(updated.preview.items.find(row => row.id === replacement.key)).toMatchObject({
+          progress: { resolution: 'PENDING' },
+          previousDecision: { blockImport: true, blockConfirmation: true, canTransfer: false }
+        });
+        const original = await prisma.financialTransaction.findFirstOrThrow({ where: { companyId } });
+        await expect(service.decide(context, session.id, replacement.key, {
+          decision: 'CONFIRM_EXISTING', expectedRevision: updated.session.revision, transactionIds: [original.id]
+        })).rejects.toThrow(/fatura definitiva/);
+        await expect(service.commit(context, session.id, updated.session.revision, [importItem(replacement.key)]))
+          .rejects.toMatchObject({ status: 409 });
+        expect(await prisma.financialTransaction.count({ where: { companyId } })).toBe(1);
+      });
+
+      it('requires manual one-to-one transfers for two identical purchases with new bank IDs', async () => {
+        unassigned = [cafe, { ...cafe, id: 'another-cafe' }];
+        const [first, second] = (await list()).unassigned;
+        const { session } = await start(first.key, second.key);
+        const imported = await service.commit(context, session.id, session.revision, [
+          { itemId: first.key, description: 'Café da manhã', categoryId },
+          { itemId: second.key, description: 'Café da tarde', categoryId }
+        ]);
+        expect(imported.progress.importedCount).toBe(2);
+        const originals = await prisma.financialTransaction.findMany({ where: { companyId } });
+        const official = await closeBill(8, [
+          { ...cafe, id: 'new-cafe-1' }, { ...cafe, id: 'new-cafe-2' }
+        ], '18.00');
+        const request = { ...official, expectedRevision: imported.session.revision };
+        const plan = await service.refresh(context, session.id, request);
+        expect(plan.summary).toMatchObject({ preservedCount: 0, ambiguousCount: 2 });
+        const promoted = await service.refresh(context, session.id, { ...request, previewToken: plan.previewToken });
+        const [left, right] = promoted.preview.items;
+        for (const item of [left, right]) {
+          expect(item.progress.resolution).toBe('PENDING');
+          expect(item.previousDecision).toMatchObject({
+            canTransfer: true, blockImport: true,
+            choices: [
+              { token: expect.any(String), label: expect.any(String) },
+              { token: expect.any(String), label: expect.any(String) }
+            ]
+          });
+          const choices = item.previousDecision!.choices!;
+          expect(choices[0].token).not.toBe(choices[1].token);
+          expect(choices[0].label).not.toBe(choices[1].label);
+        }
+        const choice = left.previousDecision!.choices![1];
+        const firstTransfer = await service.decide(context, session.id, left.id, {
+          decision: 'TRANSFER_PREVIOUS', previousDecisionToken: choice.token,
+          expectedRevision: promoted.session.revision
+        });
+        const remaining = firstTransfer.preview.items.find(row => row.id === right.id)!.previousDecision!;
+        expect(remaining).toMatchObject({ blockImport: true, canTransfer: true });
+        const remainingChoices = remaining.choices?.length ? remaining.choices : [{ token: remaining.token }];
+        expect(remainingChoices).toHaveLength(1);
+        const decision = { decision: 'TRANSFER_PREVIOUS' as const, expectedRevision: firstTransfer.session.revision };
+        await expect(service.decide(context, session.id, right.id, {
+          ...decision, previousDecisionToken: choice.token
+        })).rejects.toMatchObject({ status: 409 });
+        const secondTransfer = await service.decide(context, session.id, right.id, {
+          ...decision, previousDecisionToken: remainingChoices[0].token
+        });
+        expect(secondTransfer.progress.confirmedExistingCount).toBe(2);
+        const claims = secondTransfer.preview.items.flatMap(item => item.progress.transactionIds);
+        expect(claims.sort()).toEqual(originals.map(transaction => transaction.id).sort());
+        const after = await prisma.financialTransaction.findMany({ where: { companyId } });
+        expect(after.map(row => row.openFinanceCardMovementKey).sort()).toEqual([left.id, right.id].sort());
+      }, 30000);
+
+      it('requires review to treat a different ID and amount as a distinct pending purchase', async () => {
+        const [first] = (await list()).unassigned;
+        const { session } = await start(first.key);
+        const imported = await service.commit(context, session.id, session.revision, [importItem(first.key)]);
+        const original = await prisma.financialTransaction.findFirstOrThrow({ where: { companyId } });
+        const official = await closeBill(8, [{ ...shop, id: 'new-id', amount: '47.01' }], '47.01');
+        const request = { ...official, expectedRevision: imported.session.revision };
+        const plan = await service.refresh(context, session.id, request);
+        const promoted = await service.refresh(context, session.id, { ...request, previewToken: plan.previewToken });
+        const row = promoted.preview.items[0];
+        expect(row.previousDecision).toMatchObject({
+          blockImport: true, allowDistinct: true, token: expect.any(String),
+          choices: [{ token: expect.any(String), label: expect.stringContaining(original.description) }]
+        });
+        const review = { decision: 'REVIEW_DISTINCT' as const, expectedRevision: promoted.session.revision };
+        await expect(service.decide(context, session.id, row.id, {
+          ...review, previousDecisionToken: row.previousDecision!.choices![0].token
+        })).rejects.toMatchObject({ status: 409 });
+        await service.decide(context, session.id, row.id, {
+          ...review, previousDecisionToken: row.previousDecision!.token
+        });
+        const reopened = await service.get(context, 2026, 8);
+        expect(reopened.preview!.items[0]).toMatchObject({
+          amount: '47.01', progress: { resolution: 'PENDING', transactionIds: [] }
+        });
+        expect(reopened.preview!.items[0].previousDecision?.blockImport).not.toBe(true);
+        expect(await prisma.financialTransaction.findMany({ where: { companyId } })).toEqual([original]);
+      }, 30000);
+
+      it('blocks duplicate import on bank ID replacement and reuses the original purchase only on confirmation', async () => {
+        const [first] = (await list()).unassigned;
+        const { session } = await start(first.key);
+        const imported = await service.commit(context, session.id, session.revision, [importItem(first.key)]);
+        const original = await prisma.financialTransaction.findFirstOrThrow({ where: { companyId } });
+        const replacement = { ...shop, id: 'new-id' };
+        const official = await closeBill(8, [replacement], '47.00');
+        const request = { ...official, expectedRevision: imported.session.revision };
+        const plan = await service.refresh(context, session.id, request);
+        expect(plan.summary).toMatchObject({ preservedCount: 0, ambiguousCount: 1 });
+        const promoted = await service.refresh(context, session.id, { ...request, previewToken: plan.previewToken });
+        const row = promoted.preview.items[0];
+        expect(row.id).not.toBe(first.key);
+        expect(row).toMatchObject({
+          progress: { resolution: 'PENDING' },
+          previousDecision: { canTransfer: true, blockImport: true, token: expect.any(String) }
+        });
+        await expect(service.commit(context, session.id, promoted.session.revision, [importItem(row.id)]))
+          .rejects.toMatchObject({ status: 409 });
+        const result = await service.decide(context, session.id, row.id, {
+          decision: 'TRANSFER_PREVIOUS', previousDecisionToken: row.previousDecision!.token,
+          expectedRevision: promoted.session.revision
+        });
+        expect(result.preview.items[0].progress).toMatchObject({
+          resolution: 'CONFIRMED_EXISTING', transactionIds: [original.id]
+        });
+        expect(await prisma.financialTransaction.findMany({ where: { companyId } })).toMatchObject([
+          { id: original.id, description: original.description, amount: original.amount, categoryId,
+            openFinanceCardMovementKey: row.id }
+        ]);
+        await service.reset(context, session.id, result.session.revision);
+        const replay = await service.start(context, { ...target, ...official });
+        expect(replay.preview.items[0]).toMatchObject({
+          id: row.id, operationalMatchState: 'UNCONFIRMED', matchedTransactions: [expect.objectContaining({ id: original.id })]
+        });
+      }, 30000);
     });
 
     it('requires manual confirmation, preserves evidence and imports only the selected installment once', async () => {

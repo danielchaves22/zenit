@@ -251,6 +251,19 @@ interface ReconciliationPreviewItem {
     category: string | null;
     merchant: string | null;
     descriptionRaw: string | null;
+    unavailable?: boolean;
+  };
+  previousDecision?: {
+    reference: string;
+    label: string;
+    canTransfer: boolean;
+    token?: string;
+    choices?: Array<{ token: string; label: string }>;
+    allowDistinct?: boolean;
+    reason?: string;
+    blockImport?: boolean;
+    blockConfirmation?: boolean;
+    retryFixedTransactionId?: number;
   };
   sourceSection: string;
   cardSuffix: string | null;
@@ -296,7 +309,7 @@ interface ReconciliationPreviewItem {
 interface ReconciliationPreview {
   statement: {
     sourceType: StatementSourceType;
-    openFinance?: { billKey: string };
+    openFinance?: { billKey?: string; provisional?: boolean; unavailableCount?: number };
     fileName: string | null;
     dueDate: string;
     totalAmount: string;
@@ -347,6 +360,8 @@ interface ReconciliationCommitResult {
 type ReconciliationSessionStatus = 'OPEN' | 'COMPLETED';
 
 type ReconciliationItemDecision =
+  | 'TRANSFER_PREVIOUS'
+  | 'REVIEW_DISTINCT'
   | 'CONFIRM_EXISTING'
   | 'IGNORE'
   | 'RESTORE'
@@ -503,7 +518,8 @@ function getValueDifferenceLabel(comparison: ReconciliationValueComparison) {
 }
 
 function getIssuerComparison(preview: ReconciliationPreview | null) {
-  if (preview?.statement.sourceType !== 'OPEN_FINANCE' || !preview.valueComparison) return null;
+  if (preview?.statement.sourceType !== 'OPEN_FINANCE' ||
+      preview.statement.openFinance?.provisional || !preview.valueComparison) return null;
   const { file, zenit } = preview.valueComparison;
   const cents = (value: string) => Math.round(Number(value) * 100);
   const issuer = cents(preview.statement.totalAmount);
@@ -807,6 +823,13 @@ function referenceForBill(card: CreditCardAccount | null, bill: OpenFinanceBill)
   );
 }
 
+function matchesBankBill(card: CreditCardAccount | null, option: TargetInvoiceOption, bill: OpenFinanceBill) {
+  const reference = referenceForBill(card, bill);
+  return reference
+    ? option.referenceYear === reference.referenceYear && option.referenceMonth === reference.referenceMonth
+    : getCalendarDateValue(option.dueDate)?.slice(0, 7) === bill.dueDate.slice(0, 7);
+}
+
 function buildTargetInvoiceOptions(
   card: CreditCardAccount | null,
   invoices: ReconciliationInvoiceListItem[],
@@ -952,9 +975,20 @@ function isOpenFinanceExactMatch(item: ReconciliationPreviewItem) {
   return Boolean(item.openFinance && item.reason === 'EXACT' && item.matchedTransactions.length);
 }
 
+function isConfirmationBlocked(item: ReconciliationPreviewItem) {
+  return Boolean(item.openFinance?.unavailable || item.previousDecision?.blockConfirmation);
+}
+
+function isImportBlocked(item: ReconciliationPreviewItem, fixedId?: number | null) {
+  if (item.openFinance?.unavailable) return true;
+  if (fixedId != null && fixedId === item.previousDecision?.retryFixedTransactionId) return false;
+  return Boolean(item.previousDecision?.blockImport);
+}
+
 function isManuallyImportable(item: ReconciliationPreviewItem) {
   return (
     item.canImport &&
+    !isImportBlocked(item) &&
     !isOpenFinanceExactMatch(item) &&
     item.status !== 'OK' &&
     (!item.progress || item.progress.resolution === 'PENDING')
@@ -973,6 +1007,7 @@ function getItemResolution(item: ReconciliationPreviewItem): ReconciliationItemR
 
 function canIgnoreItem(item: ReconciliationPreviewItem) {
   return (
+    !item.openFinance?.unavailable &&
     item.status !== 'NOT_IMPORTABLE' &&
     (item.canImport || item.canImportAsCredit) &&
     getItemResolution(item) === 'PENDING'
@@ -1025,6 +1060,15 @@ function CardBankMetadata({ item }: { item: ReconciliationPreviewItem }) {
   const { category, merchant, descriptionRaw } = item.openFinance;
   return (
     <span className="mt-1 block break-words text-xs text-text-muted">
+      {item.openFinance.unavailable && (
+        <span className="block text-tone-amber">O banco deixou de listar esta compra. Aguarde a fatura definitiva para conferi-la.</span>
+      )}
+      {item.previousDecision && getItemResolution(item) === 'PENDING' && (
+        <span className="block text-tone-amber">
+          {item.previousDecision.label} em {item.previousDecision.reference}.{' '}
+          {item.previousDecision.reason || (item.previousDecision.blockImport && 'Importação bloqueada para evitar duplicidade.')}
+        </span>
+      )}
       {descriptionRaw && descriptionRaw !== item.sourceDescription && (
         <span className="block">Original do banco · {descriptionRaw}</span>
       )}
@@ -1034,6 +1078,51 @@ function CardBankMetadata({ item }: { item: ReconciliationPreviewItem }) {
         <span className="block">A importação cria apenas a parcela desta fatura.</span>
       )}
     </span>
+  );
+}
+
+function TransferPreviousDecision({
+  previous, disabled, onTransfer, onDistinct
+}: {
+  previous: NonNullable<ReconciliationPreviewItem['previousDecision']>;
+  disabled: boolean;
+  onTransfer: (token: string) => void;
+  onDistinct: (token: string) => void;
+}) {
+  const [choice, setChoice] = useState('');
+  const token = previous.choices?.length
+    ? previous.choices.find(option => option.token === choice)?.token
+    : previous.token;
+  return (
+    <div className="flex min-w-0 max-w-xs flex-col gap-1.5">
+      {previous.canTransfer && Boolean(previous.choices?.length) && (
+        <label className="text-xs font-medium text-text-muted">
+          Lançamento da provisória
+          <select value={choice} disabled={disabled} onChange={event => setChoice(event.target.value)}
+            className="mt-1 block w-full min-w-0 rounded border border-border bg-background px-2 py-2 text-sm text-text">
+            <option value="">Selecione o lançamento</option>
+            {previous.choices?.map(option => (
+              <option key={option.token} value={option.token}>{option.label}</option>
+            ))}
+          </select>
+        </label>
+      )}
+      {previous.canTransfer && (
+        <Button variant="outline" disabled={disabled || !token} onClick={() => token && onTransfer(token)}>
+          Transferir decisão de {previous.reference}
+        </Button>
+      )}
+      {previous.allowDistinct && previous.token && (
+        <>
+          <Button variant="outline" disabled={disabled} onClick={() => previous.token && onDistinct(previous.token)}>
+            É outra compra
+          </Button>
+          <span className="break-words text-xs text-text-muted">
+            Se for outra compra, você poderá importá-la separadamente.
+          </span>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -1444,6 +1533,7 @@ interface SystemInvoiceTransactionRow {
 
 interface CreditCardReconciliationSideBySideProps {
   renderFixedLinkAction: (item: ReconciliationPreviewItem) => React.ReactNode;
+  renderTransferAction: (item: ReconciliationPreviewItem) => React.ReactNode;
   canSelectFixedOccurrence: (item: ReconciliationPreviewItem, transaction: ReconciliationInvoiceSystemTransaction) => boolean;
   linkedFixedKeys: Set<string>;
   renderExpenseEditor: (item: ReconciliationPreviewItem) => React.ReactNode;
@@ -1502,6 +1592,7 @@ function CreditCardReconciliationValueSummary({
 }) {
   const comparison = preview.valueComparison;
   const isOpenFinance = preview.statement.sourceType === 'OPEN_FINANCE';
+  const partial = preview.statement.openFinance?.provisional;
   if (!comparison) {
     return (
       <Card>
@@ -1528,7 +1619,7 @@ function CreditCardReconciliationValueSummary({
         <div>
           <h2 className="text-lg font-semibold text-text">Conferência dos valores</h2>
           <p className="mt-1 text-sm text-text-muted">
-            Comparação entre {isOpenFinance ? 'os lançamentos do Open Finance' : 'o arquivo'} e os lançamentos da fatura escolhida.
+            Comparação entre {partial ? 'as compras da provisória' : isOpenFinance ? 'os lançamentos do Open Finance' : 'o arquivo'} e os lançamentos da fatura escolhida.
           </p>
         </div>
         <span
@@ -1536,14 +1627,14 @@ function CreditCardReconciliationValueSummary({
             comparison.status
           )}`}
         >
-          {getValueComparisonStatusLabel(comparison.status)}
+          {partial ? 'Comparação parcial' : getValueComparisonStatusLabel(comparison.status)}
         </span>
       </div>
 
       <div className="mt-4 grid gap-3 sm:grid-cols-3">
         <div className="rounded-xl border border-border bg-elevated px-4 py-3">
           <div className="text-xs uppercase tracking-[0.12em] text-text-muted">
-            Total comparável do {isOpenFinance ? 'Open Finance' : 'arquivo'}
+            {partial ? 'Total parcial comparável' : `Total comparável do ${isOpenFinance ? 'Open Finance' : 'arquivo'}`}
           </div>
           <div className="mt-1 text-xl font-semibold text-text">
             {formatCurrency(comparison.file.comparableAmount)}
@@ -1800,6 +1891,7 @@ function CreditCardReconciliationValueSummary({
 
 function CreditCardReconciliationSideBySide({
   renderFixedLinkAction,
+  renderTransferAction,
   canSelectFixedOccurrence,
   linkedFixedKeys,
   renderExpenseEditor,
@@ -2187,8 +2279,9 @@ function CreditCardReconciliationSideBySide({
             </div>
             {focusedItem && sessionStatus === 'OPEN' && (
               <div className="mt-3 flex flex-wrap items-start gap-2">
+                {renderTransferAction(focusedItem)}
                 {renderFixedLinkAction(focusedItem)}
-                {focusedResolution === 'PENDING' && focusedItem.canImportAsCredit && !isOpenFinanceExactMatch(focusedItem) && (
+                {focusedResolution === 'PENDING' && focusedItem.canImportAsCredit && !isImportBlocked(focusedItem) && !isOpenFinanceExactMatch(focusedItem) && (
                   <Button
                     variant="accent"
                     onClick={() => onAddCredit(focusedItem)}
@@ -2198,6 +2291,7 @@ function CreditCardReconciliationSideBySide({
                   </Button>
                 )}
                 {focusedResolution === 'PENDING' &&
+                  !isConfirmationBlocked(focusedItem) &&
                   focusedItem.status !== 'NOT_IMPORTABLE' &&
                   selectedSystemRow?.transaction.id && !usesFixedLink(focusedItem, selectedSystemRow.transaction) && (
                   <Button
@@ -2306,7 +2400,7 @@ function CreditCardReconciliationSideBySide({
                     transaction.id && resolvedSystemTransactionIds.has(transaction.id)
                   );
                   const canSelect =
-                    focusedItem && focusedResolution === 'PENDING' && !isExternalSettlement && !isAlreadyClaimed &&
+                    focusedItem && !isConfirmationBlocked(focusedItem) && focusedResolution === 'PENDING' && !isExternalSettlement && !isAlreadyClaimed &&
                     (!usesFixedLink(focusedItem, transaction) || canSelectFixedOccurrence(focusedItem, transaction));
 
                   return (
@@ -2429,6 +2523,7 @@ function CreditCardReconciliationPageInner() {
   const [bankData, setBankData] = useState<OpenFinanceBills | null>(null);
   const [bankLoading, setBankLoading] = useState(false);
   const [billKey, setBillKey] = useState('');
+  const [provisionalItemKeys, setProvisionalItemKeys] = useState<string[]>([]);
   const [showSource, setShowSource] = useState(false);
   const [fileName, setFileName] = useState<string | null>(null);
   const [fileBase64, setFileBase64] = useState('');
@@ -2491,6 +2586,7 @@ function CreditCardReconciliationPageInner() {
     ? RECONCILIATION_SOURCE_CONFIG[activeSourceType]
     : null;
   const isOpenFinancePreview = preview?.statement.sourceType === 'OPEN_FINANCE';
+  const isProvisional = Boolean(isOpenFinancePreview && preview?.statement.openFinance?.provisional);
   const issuerComparison = getIssuerComparison(preview);
   const targetInvoiceOptions = useMemo(
     () => buildTargetInvoiceOptions(card, invoices, bankData?.bills),
@@ -2504,10 +2600,7 @@ function CreditCardReconciliationPageInner() {
   const bankTargets = useMemo(() => {
     const targets = new Map<string, TargetInvoiceOption>();
     for (const bill of bankData?.bills ?? []) {
-      const reference = referenceForBill(card, bill);
-      const target = targetInvoiceOptions.find((option) => reference
-        ? option.referenceYear === reference.referenceYear && option.referenceMonth === reference.referenceMonth
-        : getCalendarDateValue(option.dueDate)?.slice(0, 7) === bill.dueDate.slice(0, 7));
+      const target = targetInvoiceOptions.find(option => matchesBankBill(card, option, bill));
       if (target) targets.set(bill.key, target);
     }
     return targets;
@@ -2515,6 +2608,7 @@ function CreditCardReconciliationPageInner() {
   const hasMatchingBill = Boolean(
     cardLink?.active && selectedTargetInvoice && bankTargets.get(billKey)?.key === selectedTargetInvoice.key
   );
+  const startingProvisional = Boolean(cardLink?.active && bankData && !billKey && provisionalItemKeys.length);
   const targetInvoiceTransactions = useMemo(
     () => targetInvoiceDetail?.transactions || [],
     [targetInvoiceDetail]
@@ -2832,6 +2926,9 @@ function CreditCardReconciliationPageInner() {
       return;
     }
 
+    setProvisionalItemKeys([]);
+    setBankData(null);
+    setBillKey('');
     void fetchCard();
     void fetchInvoices();
     void fetchCategories();
@@ -3099,7 +3196,11 @@ function CreditCardReconciliationPageInner() {
     setSession(workspace.session);
     setSessionProgress(workspace.progress);
     setPreview(nextPreview);
-    if (nextPreview) setShowSource(false);
+    if (nextPreview) {
+      setShowSource(false);
+      setProvisionalItemKeys([]);
+      setBillKey('');
+    }
     setCommitResult(workspace.commitResult || null);
     setFileName(workspace.session?.fileName || nextPreview?.statement.fileName || null);
     setFileBase64('');
@@ -3292,7 +3393,7 @@ function CreditCardReconciliationPageInner() {
   }
 
   async function runPreview() {
-    if (bankData && !hasMatchingBill) {
+    if (bankData && !hasMatchingBill && !startingProvisional) {
       addToast('Selecione a fatura do Open Finance para o mesmo mês de vencimento.', 'error');
       return;
     }
@@ -3309,6 +3410,11 @@ function CreditCardReconciliationPageInner() {
 
     if (!selectedTargetInvoice) {
       addToast('Selecione a fatura-alvo antes de analisar', 'error');
+      return;
+    }
+
+    if (bankData && isProvisional) {
+      addToast('Use Atualizar fatura para manter as decisões da provisória.', 'error');
       return;
     }
 
@@ -3331,7 +3437,7 @@ function CreditCardReconciliationPageInner() {
       ) =>
         api.post(`/financial/credit-cards/${accountId}/reconciliation/sessions`, {
           ...(bankData
-            ? { sourceType: 'OPEN_FINANCE', billKey }
+            ? { sourceType: 'OPEN_FINANCE', ...(startingProvisional ? { provisionalItemKeys } : { billKey }) }
             : { sourceType: fileSourceType, fileBase64, fileName }),
           targetReferenceYear: selectedTargetInvoice.referenceYear,
           targetReferenceMonth: selectedTargetInvoice.referenceMonth,
@@ -3549,11 +3655,13 @@ function CreditCardReconciliationPageInner() {
     setFileBase64('');
     setFileSourceType(null);
     setBillKey('');
+    setProvisionalItemKeys([]);
     setBankData(data);
   }
 
   function selectBankBill(bill: OpenFinanceBill | undefined) {
     const target = bill && bankTargets.get(bill.key);
+    setProvisionalItemKeys([]);
     setBillKey(target && bill ? bill.key : '');
     if (target) transitionToTargetInvoice(target.key);
   }
@@ -3623,7 +3731,7 @@ function CreditCardReconciliationPageInner() {
       const csv = buildCreditCardReconciliationCsv({
         cardName: card?.name || 'Cartao',
         sourceLabel: preview.statement.sourceType === 'OPEN_FINANCE'
-          ? 'Open Finance'
+          ? isProvisional ? 'Open Finance · Provisória (total parcial)' : 'Open Finance'
           : RECONCILIATION_SOURCE_CONFIG[preview.statement.sourceType].sourceLabel,
         statusFilterLabel: statusFilter === 'ALL' ? 'Todos' : getStatusLabel(statusFilter),
         fileName,
@@ -3770,6 +3878,14 @@ function CreditCardReconciliationPageInner() {
     let selectedItems: ReconciliationCommitSelection[] = [];
     try {
       selectedItems = selectionOverride || buildCommitPayload(itemIds, action);
+      const byId = new Map(preview.items.map(item => [item.id, item]));
+      for (const selection of selectedItems) {
+        const item = byId.get(selection.itemId);
+        const fixedId = selection.action === 'LINK_FIXED' ? selection.fixedTransactionId : undefined;
+        if (!item || isImportBlocked(item, fixedId)) {
+          throw new Error('Confira as compras indisponíveis ou já conciliadas antes de importar.');
+        }
+      }
     } catch (error: any) {
       addToast(error.message || 'Revise os dados selecionados antes de continuar', 'error');
       return;
@@ -3912,7 +4028,8 @@ function CreditCardReconciliationPageInner() {
   async function updateItemDecision(
     itemId: string,
     decision: ReconciliationItemDecision,
-    transactionIds?: number[]
+    transactionIds?: number[],
+    previousDecisionToken?: string
   ) {
     if (!session || !selectedTargetInvoice) {
       addToast('Carregue uma conciliacao antes de salvar a decisao', 'error');
@@ -3934,6 +4051,16 @@ function CreditCardReconciliationPageInner() {
       return;
     }
 
+    const targetItem = preview?.items.find(item => item.id === itemId);
+    if (decision === 'CONFIRM_EXISTING' && (!targetItem || isConfirmationBlocked(targetItem))) return;
+    const previous = targetItem?.previousDecision;
+    if (decision === 'TRANSFER_PREVIOUS' && (!previous?.canTransfer || !previousDecisionToken ||
+        !(previous.choices?.length
+          ? previous.choices.some(option => option.token === previousDecisionToken)
+          : previous.token === previousDecisionToken))) return;
+    if (decision === 'REVIEW_DISTINCT' && (!previous?.allowDistinct || !previousDecisionToken ||
+        previous.token !== previousDecisionToken)) return;
+
     if (
       decisionItemIds.length > 0 ||
       commitLoading ||
@@ -3951,6 +4078,7 @@ function CreditCardReconciliationPageInner() {
           {
             expectedRevision: session.revision,
             decision,
+            ...(previousDecisionToken ? { previousDecisionToken } : {}),
             ...(transactionIds?.length ? { transactionIds } : {})
           }
         );
@@ -3958,6 +4086,10 @@ function CreditCardReconciliationPageInner() {
 
         if (decision === 'CONFIRM_EXISTING') {
           addToast('Correspondencia existente confirmada e andamento salvo', 'success');
+        } else if (decision === 'TRANSFER_PREVIOUS') {
+          addToast('Decisão transferida. Os lançamentos financeiros foram preservados.', 'success');
+        } else if (decision === 'REVIEW_DISTINCT') {
+          addToast('Compra separada para revisão. Nenhum lançamento foi importado.', 'success');
         } else if (decision === 'IGNORE') {
           addToast('Item ignorado e andamento salvo', 'success');
         } else if (decision === 'UNCONFIRM_EXISTING') {
@@ -3975,7 +4107,8 @@ function CreditCardReconciliationPageInner() {
         }
       } catch (error: any) {
         addToast(error.response?.data?.error || 'Erro ao salvar a decisao do item', 'error');
-        if (error.response?.data?.code === 'REVISION_CONFLICT') {
+        if (error.response?.data?.code === 'REVISION_CONFLICT' ||
+            (previousDecisionToken && error.response?.status === 409)) {
           await fetchReconciliationSession(selectedTargetInvoice);
           return;
         }
@@ -4021,7 +4154,7 @@ function CreditCardReconciliationPageInner() {
   }
 
   async function updateSessionStatus(status: ReconciliationSessionStatus) {
-    if (!session || !selectedTargetInvoice) {
+    if (!session || !selectedTargetInvoice || (status === 'COMPLETED' && isProvisional)) {
       return;
     }
 
@@ -4098,7 +4231,8 @@ function CreditCardReconciliationPageInner() {
 
   function canSelectFixedOccurrence(item: ReconciliationPreviewItem, transaction: ReconciliationInvoiceSystemTransaction) {
     const target = fixedOccurrenceTarget(transaction, targetReference);
-    if (!isPurchaseForFixedLink(item) || getItemResolution(item) !== 'PENDING' || !target ||
+    if (isConfirmationBlocked(item) || isImportBlocked(item, transaction.id) || !isPurchaseForFixedLink(item) ||
+        getItemResolution(item) !== 'PENDING' || !target ||
         (fixedRowsByOccurrence.has(target.occurrenceKey) && fixedRowsByOccurrence.get(target.occurrenceKey) !== transaction)) return false;
     const key = getSystemInvoiceTransactionKey(transaction);
     return !linkedFixedKeys.has(key) && !identityCollisionRowIds.has(key) &&
@@ -4109,6 +4243,9 @@ function CreditCardReconciliationPageInner() {
   function indicatedFixedRow(item: ReconciliationPreviewItem) {
     const selectedKey = localSystemSelections[item.id];
     if (selectedKey) return targetInvoiceTransactionsByKey.get(selectedKey);
+    if (item.previousDecision?.retryFixedTransactionId) {
+      return targetInvoiceTransactionsByKey.get(`transaction:${item.previousDecision.retryFixedTransactionId}`);
+    }
     const match = item.matchedTransactions.length === 1 ? item.matchedTransactions[0] : null;
     if (!selectedTargetInvoice || !match?.fixedTemplateId ||
         match.invoiceReference !== formatReference(selectedTargetInvoice.referenceMonth, selectedTargetInvoice.referenceYear)) return null;
@@ -4117,6 +4254,20 @@ function CreditCardReconciliationPageInner() {
     // Historical invoices can omit projections from their detail while the session
     // still supplies an identified projection for that exact invoice.
     return match.matchSource === 'PROJECTED_FIXED' ? { ...match, isFixedProjection: true } : null;
+  }
+
+  function renderTransferAction(item: ReconciliationPreviewItem) {
+    const previous = item.previousDecision;
+    if (!previous || !(previous.canTransfer || previous.allowDistinct) ||
+        (!previous.token && !previous.choices?.length) || getItemResolution(item) !== 'PENDING' || sessionCompleted ||
+        item.openFinance?.unavailable) return null;
+    return (
+      <TransferPreviousDecision key={`${session?.id}:${session?.revision}:${item.id}`}
+        previous={previous}
+        onTransfer={token => void updateItemDecision(item.id, 'TRANSFER_PREVIOUS', undefined, token)}
+        onDistinct={token => void updateItemDecision(item.id, 'REVIEW_DISTINCT', undefined, token)}
+        disabled={!sessionTargetReady || sourceBusy || targetInvoiceDetail?.status === 'PAID'} />
+    );
   }
 
   function renderFixedLinkAction(item: ReconciliationPreviewItem) {
@@ -4282,6 +4433,11 @@ function CreditCardReconciliationPageInner() {
                   setLoading={setBankLoading}
                   data={bankData}
                   billKey={billKey}
+                  provisionalItemKeys={provisionalItemKeys}
+                  onSelectProvisional={keys => {
+                    setBillKey('');
+                    setProvisionalItemKeys(keys);
+                  }}
                   onLoad={handleBankData}
                   onSelect={selectBankBill}
                   canUse={(bill) => bankTargets.has(bill.key)}
@@ -4372,7 +4528,7 @@ function CreditCardReconciliationPageInner() {
                   <Button
                     variant="accent"
                     onClick={() => void runPreview()}
-                    disabled={fileSelectionDisabled || (bankData ? !hasMatchingBill : !fileBase64)}
+                    disabled={fileSelectionDisabled || (bankData ? isProvisional || (!hasMatchingBill && !startingProvisional) : !fileBase64)}
                     className="flex shrink-0 items-center justify-center gap-2 xl:mt-5"
                   >
                     {previewLoading ? (
@@ -4383,7 +4539,7 @@ function CreditCardReconciliationPageInner() {
                     ) : (
                       <>
                         <FileSearch size={16} />
-                        Analisar fatura
+                        {startingProvisional ? 'Iniciar provisória' : 'Analisar fatura'}
                       </>
                     )}
                   </Button>
@@ -4407,9 +4563,15 @@ function CreditCardReconciliationPageInner() {
                   <p className="mt-2 text-xs text-text-muted">
                     {sessionCompleted
                       ? 'Reabra a conciliação concluída para fazer alterações.'
+                      : isProvisional
+                        ? 'Esta referência já tem uma provisória. Use “Atualizar fatura” para incluir compras ou usar a fatura definitiva.'
+                      : startingProvisional
+                        ? 'Confira a referência das compras selecionadas. Iniciar a provisória não importa lançamentos.'
                       : hasMatchingBill
                         ? 'Confira a referência sugerida pelo mês de vencimento. A análise não importa lançamentos.'
-                        : 'Escolha a fatura do banco para localizar o mês de referência no Cash.'}
+                        : bankData.unassigned?.length
+                          ? 'Escolha a fatura do banco ou selecione as compras em “Sem fatura identificada”.'
+                          : 'Escolha a fatura do banco para localizar o mês de referência no Cash.'}
                   </p>
                 )}
               </div>
@@ -4445,7 +4607,12 @@ function CreditCardReconciliationPageInner() {
                       )}
                     </span>
                   </div>
-                  {preview.valueComparison ? (
+                  {isProvisional ? (
+                    <div className="flex flex-wrap items-baseline gap-2">
+                      <span className="text-xs uppercase tracking-[0.14em] text-text-muted">Total parcial</span>
+                      <span className="font-semibold text-text">{formatCurrency(preview.statement.totalAmount)}</span>
+                    </div>
+                  ) : preview.valueComparison ? (
                     <>
                       <div className="flex items-baseline gap-2">
                         <span className="text-xs uppercase tracking-[0.14em] text-text-muted">
@@ -4509,12 +4676,16 @@ function CreditCardReconciliationPageInner() {
                           : 'border-blue-500/40 bg-tone-blue-soft text-tone-blue'
                       }`}
                     >
-                      {session.status === 'COMPLETED' ? 'Concluida' : 'Em andamento'}
+                      {isProvisional ? 'Provisória' : session.status === 'COMPLETED' ? 'Concluida' : 'Em andamento'}
                     </span>
                     {session.status === 'OPEN' && selectedTargetInvoice && (
                       <CreditCardReconciliationRefresh
                         key={`${session.id}:${session.revision}`}
                         session={session}
+                        provisional={isProvisional ? {
+                          currentIds: new Set(preview.items.map(item => item.id)),
+                          matchesBill: bill => matchesBankBill(card, selectedTargetInvoice, bill)
+                        } : undefined}
                         dueDate={isOpenFinancePreview ? preview.statement.dueDate : selectedTargetInvoice.dueDate}
                         disabled={fileSelectionDisabled || Boolean(creditItem) || confirmation.isOpen}
                         active={sessionActionLoading === 'REFRESH'}
@@ -4541,11 +4712,14 @@ function CreditCardReconciliationPageInner() {
                         variant="accent"
                         onClick={() => void updateSessionStatus('COMPLETED')}
                         title={
-                          displayedSessionProgress.pendingCount > 0
+                          isProvisional
+                            ? 'Use a fatura definitiva para concluir.'
+                            : displayedSessionProgress.pendingCount > 0
                             ? 'Resolva ou ignore os itens pendentes antes de concluir a conciliacao.'
                             : undefined
                         }
                         disabled={
+                          isProvisional ||
                           sessionActionLoading !== null ||
                           !sessionTargetReady ||
                           commitLoading ||
@@ -4571,6 +4745,17 @@ function CreditCardReconciliationPageInner() {
                     >
                       {sessionActionLoading === 'RESET' ? 'Reiniciando...' : 'Reiniciar'}
                     </Button>
+                  </div>
+                )}
+                {isProvisional && (
+                  <div className="w-full border-t border-border pt-3 text-sm text-text-muted">
+                    Use <strong>Atualizar fatura</strong> para incluir compras ou comparar com a fatura definitiva.
+                    Você poderá concluir depois de confirmar a fatura do banco.
+                    {Boolean(preview.statement.openFinance?.unavailableCount) && (
+                      <p className="mt-1 text-tone-amber">
+                        Compras que saíram da consulta e continuam no total parcial · {preview.statement.openFinance?.unavailableCount}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
@@ -4732,6 +4917,7 @@ function CreditCardReconciliationPageInner() {
               ) : reconciliationViewMode === 'SIDE_BY_SIDE' ? (
                 <CreditCardReconciliationSideBySide
                   renderFixedLinkAction={renderFixedLinkAction}
+                  renderTransferAction={renderTransferAction}
                   canSelectFixedOccurrence={canSelectFixedOccurrence}
                   linkedFixedKeys={linkedFixedKeys}
                   renderExpenseEditor={renderExpenseEditor}
@@ -4914,8 +5100,9 @@ function CreditCardReconciliationPageInner() {
                                 {formatCurrency(item.amount)}
                               </div>
                               <div className="flex flex-wrap gap-2 lg:justify-end">
+                                {renderTransferAction(item)}
                                 {renderFixedLinkAction(item)}
-                                {item.canImportAsCredit && !isOpenFinanceExactMatch(item) && resolution === 'PENDING' && (
+                                {item.canImportAsCredit && !isImportBlocked(item) && !isOpenFinanceExactMatch(item) && resolution === 'PENDING' && (
                                   <Button
                                     variant="accent"
                                     onClick={() => setCreditItemId(item.id)}
@@ -5226,7 +5413,7 @@ function CreditCardReconciliationPageInner() {
                               </div>
                             )}
 
-                            {resolution === 'PENDING' &&
+                            {resolution === 'PENDING' && !isConfirmationBlocked(item) &&
                               item.status !== 'NOT_IMPORTABLE' && (
                               <div className="rounded-lg border border-border bg-elevated px-4 py-3">
                                 <div className="text-xs uppercase tracking-[0.18em] text-text-subtle">

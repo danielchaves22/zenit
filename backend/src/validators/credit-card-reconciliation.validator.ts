@@ -150,7 +150,11 @@ const sessionTarget = z.object({
   expectedRevision: expectedRevisionSchema.optional()
 });
 
-// Financial data for this source is always fetched on the server, including on replacement.
+const movementKey = z.string().regex(/^[a-f0-9]{64}$/, 'Identificador do Open Finance inválido.');
+const provisionalKeys = z.array(movementKey).max(5000)
+  .refine(keys => new Set(keys).size === keys.length, 'Há compras repetidas na seleção.');
+
+// Movement keys select evidence. Only the server can supply the actual statement data.
 export const startCreditCardReconciliationSessionSchema = z.discriminatedUnion('sourceType', [
   sessionTarget.extend({
     sourceType: sourceTypeSchema,
@@ -159,9 +163,16 @@ export const startCreditCardReconciliationSessionSchema = z.discriminatedUnion('
   }),
   sessionTarget.extend({
     sourceType: z.literal('OPEN_FINANCE'),
-    billKey: z.string().regex(/^[a-f0-9]{64}$/, 'Selecione a fatura do Open Finance.')
+    billKey: movementKey.optional(),
+    provisionalItemKeys: provisionalKeys.optional()
   }).strict()
 ]).superRefine((value, ctx) => {
+  if (value.sourceType === 'OPEN_FINANCE' &&
+      ((value.billKey === undefined) === (value.provisionalItemKeys === undefined) ||
+       value.provisionalItemKeys?.length === 0)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['provisionalItemKeys'],
+      message: 'Selecione uma fatura do banco ou as compras para iniciar a provisória.' });
+  }
   if (!value.replace) {
     return;
   }
@@ -196,15 +207,21 @@ const refreshTarget = z.object({
   previewToken: z.string().regex(/^[a-f0-9]{64}$/, 'Prévia de atualização inválida.').optional()
 }).strict();
 
-// The target invoice and Open Finance bill always come from the saved session.
+// A new bill key is accepted by the service only when promoting a provisional session.
 export const refreshCreditCardReconciliationSessionSchema = z.discriminatedUnion('sourceType', [
   refreshTarget.extend({
     sourceType: sourceTypeSchema,
     fileBase64: fileBase64Schema,
     fileName: z.string().trim().min(1, 'Nome do arquivo e obrigatorio').max(255)
   }),
-  refreshTarget.extend({ sourceType: z.literal('OPEN_FINANCE') })
-]);
+  refreshTarget.extend({
+    sourceType: z.literal('OPEN_FINANCE'),
+    billKey: movementKey.optional(),
+    provisionalItemKeys: provisionalKeys.optional()
+  })
+]).refine(value => value.sourceType !== 'OPEN_FINANCE' ||
+  value.billKey === undefined || value.provisionalItemKeys === undefined,
+  'Escolha entre continuar a provisória e usar a fatura definitiva.');
 
 export const commitCreditCardReconciliationSessionSchema = z.object({
   accountId: z.coerce.number().int().positive(),
@@ -221,14 +238,21 @@ export const decideCreditCardReconciliationItemSchema = z.object({
   itemId: z.string().trim().min(1).max(64),
   expectedRevision: expectedRevisionSchema,
   decision: z.enum([
+    'TRANSFER_PREVIOUS',
+    'REVIEW_DISTINCT',
     'CONFIRM_EXISTING',
     'IGNORE',
     'RESTORE',
     'UNCONFIRM_EXISTING',
     'UNLINK_FIXED'
   ]),
+  previousDecisionToken: movementKey.optional(),
   transactionIds: z.array(z.coerce.number().int().positive()).max(50).optional()
 }).superRefine((value, ctx) => {
+  if ((value.decision === 'TRANSFER_PREVIOUS' || value.decision === 'REVIEW_DISTINCT') !== !!value.previousDecisionToken) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['previousDecisionToken'],
+      message: 'Confira novamente a decisão que deseja transferir.' });
+  }
   const transactionIds = value.transactionIds || [];
   if (value.decision === 'CONFIRM_EXISTING' && transactionIds.length === 0) {
     ctx.addIssue({

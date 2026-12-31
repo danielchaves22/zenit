@@ -8,6 +8,7 @@ import api from '@/lib/api';
 import type { CreditCardReconciliationSourceType } from '@/utils/banks';
 import { readFileAsDataUrl } from '@/utils/creditCardReconciliation';
 import { formatCalendarDate } from '@/utils/financialStatus';
+import { getOpenFinanceBills, UnassignedMovements, type OpenFinanceBill, type OpenFinanceBills } from './CreditCardOpenFinanceSource';
 
 interface StatementRow {
   id: string;
@@ -26,6 +27,7 @@ interface RefreshPreview {
   unchanged: boolean;
   previousTotal: string;
   total: string;
+  unavailable?: Pick<StatementRow, 'id' | 'description' | 'amount' | 'date'>[];
   summary: {
     preservedCount: number;
     unchangedCount: number;
@@ -50,6 +52,10 @@ interface RefreshProps<Workspace> {
     sourceType: CreditCardReconciliationSourceType | 'OPEN_FINANCE';
   };
   dueDate: string;
+  provisional?: {
+    currentIds: Set<string>;
+    matchesBill: (bill: OpenFinanceBill) => boolean;
+  };
   disabled: boolean;
   active: boolean;
   hasDrafts: boolean;
@@ -88,12 +94,12 @@ function Row({ row, label }: { row: StatementRow; label?: string }) {
   );
 }
 
-function Changes({ preview, hasDrafts }: { preview: RefreshPreview; hasDrafts: boolean }) {
+function Changes({ preview, hasDrafts, partial }: { preview: RefreshPreview; hasDrafts: boolean; partial: boolean }) {
   const { summary, changes } = preview;
   return (
     <>
       <p className="font-medium text-text">
-        Total de {currency.format(Number(preview.previousTotal))} para {currency.format(Number(preview.total))}
+        {partial ? 'Total parcial' : 'Total'} de {currency.format(Number(preview.previousTotal))} para {currency.format(Number(preview.total))}
       </p>
       <p>
         Itens sem alteração · {summary.unchangedCount}<br />
@@ -116,6 +122,16 @@ function Changes({ preview, hasDrafts }: { preview: RefreshPreview; hasDrafts: b
           Confira as compras já lançadas para evitar duplicações.
         </p>
       )}
+      {Boolean(preview.unavailable?.length) && (
+        <div className="space-y-1 text-tone-amber">
+          <p>O banco deixou de listar estes itens entre as compras sem fatura. Eles continuam no total parcial até a conferência da fatura definitiva.</p>
+          <ul className="list-disc pl-4">
+            {preview.unavailable?.map(row => (
+              <li key={row.id}>{row.description} · {currency.format(Number(row.amount))}{row.date && ` · ${formatCalendarDate(row.date)}`}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {hasDrafts && <p className="text-tone-amber">As seleções e edições ainda não salvas serão descartadas.</p>}
       {changes.length > 0 && (
         <ul className="divide-y divide-border" aria-label="Diferenças na fatura">
@@ -137,14 +153,21 @@ function Changes({ preview, hasDrafts }: { preview: RefreshPreview; hasDrafts: b
 }
 
 export function CreditCardReconciliationRefresh<Workspace>({
-  session, dueDate, disabled, active, hasDrafts, onActiveChange, onConflict, onApply
+  session, dueDate, provisional, disabled, active, hasDrafts, onActiveChange, onConflict, onApply
 }: RefreshProps<Workspace>) {
   const { addToast } = useToast();
   const { id, accountId, revision, sourceType } = session;
   const format = sourceType === 'OPEN_FINANCE' ? null : formats[sourceType];
   const url = `/financial/credit-cards/${accountId}/reconciliation/sessions/${id}/refresh`;
-  const [phase, setPhase] = useState<'COMPARE' | 'APPLY' | null>(null);
+  const [phase, setPhase] = useState<'LOAD' | 'COMPARE' | 'APPLY' | null>(null);
   const [preview, setPreview] = useState<RefreshPreview | null>(null);
+  const [bank, setBank] = useState<OpenFinanceBills | null>(null);
+  const [billKey, setBillKey] = useState('');
+  const [provisionalItemKeys, setProvisionalItemKeys] = useState<string[]>([]);
+  const eligibleBills = provisional && bank ? bank.bills.filter(provisional.matchesBill) : [];
+  const extra = provisional && bank
+    ? bank.unassigned?.filter(entry => !provisional.currentIds.has(entry.key)) ?? [] : [];
+  const definitive = eligibleBills.find(bill => bill.key === billKey);
   const [error, setError] = useState('');
   const file = useRef<{ fileName: string; fileBase64: string } | null>(null);
   const request = useRef<AbortController | null>(null);
@@ -158,7 +181,7 @@ export function CreditCardReconciliationRefresh<Workspace>({
     body.current?.focus();
     const trapTab = (event: KeyboardEvent) => {
       if (event.key !== 'Tab') return;
-      const controls = dialog?.querySelectorAll<HTMLElement>('button:enabled, input:enabled, [tabindex="0"]');
+      const controls = dialog?.querySelectorAll<HTMLElement>('button:enabled, input:enabled, select:enabled, [tabindex="0"]');
       if (!controls?.length) return;
       const start = controls[0];
       const end = controls[controls.length - 1];
@@ -178,10 +201,35 @@ export function CreditCardReconciliationRefresh<Workspace>({
     request.current?.abort();
     request.current = null;
     file.current = null;
+    setBank(null);
+    setBillKey('');
+    setProvisionalItemKeys([]);
     setPreview(null);
     setPhase(null);
     setError('');
     onActiveChange(false);
+  }
+
+  async function loadProvisional() {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setError('');
+    setPhase('LOAD');
+    setBank(null);
+    setBillKey('');
+    setProvisionalItemKeys([]);
+    try {
+      const result = await getOpenFinanceBills(accountId, controller.signal);
+      if (!controller.signal.aborted) setBank(result);
+    } catch (err: any) {
+      if (!controller.signal.aborted) setError(err.response?.data?.error || 'Não foi possível consultar as faturas. Tente novamente.');
+    } finally {
+      if (!controller.signal.aborted) {
+        setPhase(null);
+        request.current = null;
+      }
+    }
   }
 
   async function compareOrApply(nextFile?: File) {
@@ -205,7 +253,10 @@ export function CreditCardReconciliationRefresh<Workspace>({
         if (signal.aborted) return;
         file.current = { fileName: nextFile.name, fileBase64 };
       }
-      const payload = { sourceType, expectedRevision: revision, ...file.current };
+      const payload = {
+        sourceType, expectedRevision: revision, ...file.current,
+        ...(provisional ? (billKey ? { billKey } : { provisionalItemKeys }) : {})
+      };
       if (preview) {
         const result = await api.post<Workspace>(url, { ...payload, previewToken: preview.previewToken }, { signal });
         if (signal.aborted) return;
@@ -233,6 +284,7 @@ export function CreditCardReconciliationRefresh<Workspace>({
       if (!signal.aborted) {
         request.current = null;
         setPhase(null);
+        if (body.current) body.current.scrollTop = 0;
         body.current?.focus();
       }
     }
@@ -243,7 +295,8 @@ export function CreditCardReconciliationRefresh<Workspace>({
       <Button type="button" variant="outline" disabled={disabled}
         onClick={() => {
           onActiveChange(true);
-          if (!format) void compareOrApply();
+          if (provisional) void loadProvisional();
+          else if (!format) void compareOrApply();
         }}>
         <RefreshCw size={15} /> Atualizar fatura
       </Button>
@@ -254,19 +307,59 @@ export function CreditCardReconciliationRefresh<Workspace>({
               <Button type="button" variant="outline" disabled={phase === 'APPLY'} onClick={close}>
                 {preview?.unchanged ? 'Voltar à conciliação' : 'Cancelar'}
               </Button>
+              {provisional && bank && !phase && !preview && !error && (
+                <Button type="button" onClick={() => void compareOrApply()}>Comparar</Button>
+              )}
               {preview && !preview.unchanged && (
                 <Button type="button" disabled={Boolean(phase)} onClick={() => void compareOrApply()}>
-                  {phase === 'APPLY' ? 'Atualizando…' : 'Confirmar atualização'}
+                  {phase === 'APPLY' ? 'Atualizando…' : definitive ? 'Usar fatura definitiva' : 'Confirmar atualização'}
                 </Button>
               )}
               {!format && error && (
-                <Button type="button" disabled={Boolean(phase)} onClick={() => void compareOrApply()}>Consultar novamente</Button>
+                <Button type="button" disabled={Boolean(phase)}
+                  onClick={() => void (provisional ? loadProvisional() : compareOrApply())}>Consultar novamente</Button>
               )}
             </div>
           }>
           <div ref={body} tabIndex={0} className="max-h-[max(5rem,calc(100dvh-15rem))] space-y-3 overflow-y-auto break-words pr-1 text-sm text-text-muted focus-visible:outline-accent">
-            <p>{file.current?.fileName || format?.label || 'Open Finance'} · Vencimento em {formatCalendarDate(dueDate)}</p>
+            <p>{file.current?.fileName || format?.label || 'Open Finance'} · Vencimento em {formatCalendarDate(definitive?.dueDate ?? dueDate)}</p>
             {error && <p role="alert" className="text-tone-red">{error}</p>}
+            {phase === 'LOAD' && <p role="status">Consultando lançamentos e faturas…</p>}
+            {provisional && bank && !preview && !phase && !error && (
+              <>
+                {eligibleBills.length > 0 ? (
+                  <>
+                    <p className="font-medium text-accent">Fatura definitiva disponível</p>
+                    <label className="block font-medium text-text">
+                      Origem da atualização
+                      <select className="mt-1 block w-full min-w-0 rounded border border-border bg-background px-2 py-2 text-sm"
+                        value={billKey} onChange={event => setBillKey(event.target.value)}>
+                        <option value="">Continuar provisória</option>
+                        {eligibleBills.map(bill => (
+                          <option key={bill.key} value={bill.key}>
+                            Definitiva · {formatCalendarDate(bill.dueDate)} · {currency.format(Number(bill.totalAmount))}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                ) : (
+                  <p>O banco ainda não informou a fatura definitiva para este vencimento.</p>
+                )}
+                {definitive ? (
+                  <p>Compare a fatura completa do banco com a provisória. Confira as diferenças antes de confirmar a mudança.</p>
+                ) : (
+                  <>
+                    <p>As compras da provisória serão consultadas de novo. Marque apenas as que deseja acrescentar a esta fatura.</p>
+                    {extra.length ? (
+                      <div className="rounded-lg border border-border">
+                        <UnassignedMovements entries={extra} selected={provisionalItemKeys} onChange={setProvisionalItemKeys} />
+                      </div>
+                    ) : <p>Nenhuma compra nova sem fatura identificada.</p>}
+                  </>
+                )}
+              </>
+            )}
             {phase === 'COMPARE' && <p role="status">Comparando com a fatura salva…</p>}
             {format && !preview && !phase && (
               <label className="block">
@@ -281,7 +374,15 @@ export function CreditCardReconciliationRefresh<Workspace>({
               </label>
             )}
             {preview?.unchanged && <p role="status">A fatura já está atualizada. Nenhuma alteração foi feita.</p>}
-            {preview && !preview.unchanged && <Changes preview={preview} hasDrafts={hasDrafts} />}
+            {preview && !preview.unchanged && (
+              <>
+                {definitive && <p className="font-semibold text-accent">Da provisória para a fatura definitiva</p>}
+                {provisional && preview.summary.ambiguousCount > 0 && (
+                  <p className="text-tone-amber">Uma compra repetida ou com outro identificador exige nova confirmação.</p>
+                )}
+                <Changes preview={preview} hasDrafts={hasDrafts} partial={Boolean(provisional && !definitive)} />
+              </>
+            )}
           </div>
         </Modal>,
         document.body

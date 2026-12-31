@@ -123,6 +123,34 @@ function fixedCommitFixture(hasReceipt: boolean) {
 }
 
 describe('Credit card statement reconciliation service', () => {
+  it('usa o vencimento previsto do Cash na provisória e valida o vencimento informado na definitiva', () => {
+    const target = { referenceYear: 2026, referenceMonth: 12 };
+    const account = { id: 1, statementClosingDay: 25, statementDueDay: 5 };
+    const data = {
+      accountKey: 'cartao', totalAmount: '0.10',
+      items: [{
+        id: 'compra', amount: '0.10', date: '2026-12-18', purchaseDate: null, description: 'Compra',
+        installmentNumber: null, totalInstallments: null,
+        openFinance: { unavailable: true, category: null, categoryId: null, descriptionRaw: null,
+          operationType: null, merchant: null }
+      }]
+    };
+    const draft = { ...data, ...target, provisional: true as const };
+    const parsed = __private__.parseOpenFinanceStatement(draft, null, target, account);
+    expect(parsed).toMatchObject({
+      ...target, openFinance: { provisional: true, unavailableCount: 1 },
+      items: [{ id: 'compra', openFinance: { unavailable: true } }]
+    });
+    expect(parsed.openFinance).not.toHaveProperty('billKey');
+    expect([parsed.dueDate.getFullYear(), parsed.dueDate.getMonth(), parsed.dueDate.getDate()]).toEqual([2027, 0, 5]);
+    expect(() => __private__.parseOpenFinanceStatement({ ...draft, referenceMonth: 11 }, null, target, account))
+      .toThrow('outra fatura');
+    const bill = { ...data, billKey: 'oficial', dueDate: '2027-01-06' };
+    expect(__private__.parseOpenFinanceStatement(bill, null, target, account).openFinance).toEqual({ billKey: 'oficial' });
+    expect(() => __private__.parseOpenFinanceStatement({ ...bill, dueDate: '2027-02-06' }, null, target, account))
+      .toThrow('mês de vencimento');
+  });
+
   it('uses a newly materialized charge at its statement amount as evidence for other imports in the same batch', async () => {
     const { params } = fixedCommitFixture(false);
     const csv = 'date,title,amount\n2026-11-10,Plano exterior,121.00\n2026-12-10,Outra linha,121.00';

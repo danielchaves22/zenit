@@ -120,6 +120,8 @@ interface CreditCardReconciliationCsvItem {
   sourceSection: string;
   cardSuffix: string | null;
   canImport: boolean;
+  openFinance?: { unavailable?: boolean; category?: string | null };
+  previousDecision?: { blockImport?: boolean };
   nonImportableReason: string | null;
   progress?: ReconciliationItemProgress | null;
   categorySuggestion: CreditCardReconciliationCsvCategorySuggestion;
@@ -271,12 +273,14 @@ function isReconciliationItemCurrentlyImportable(
 ) {
   return (
     item.canImport &&
+    !item.openFinance?.unavailable && !item.previousDecision?.blockImport &&
     item.status !== 'OK' &&
     (!item.progress || item.progress.resolution === 'PENDING')
   );
 }
 
 function getReconciliationReasonLabel(item: CreditCardReconciliationCsvItem) {
+  if (item.openFinance?.unavailable) return 'Compra ausente da consulta. Aguarde a fatura definitiva.';
   const acceptedDifference = getAcceptedDifferenceLabel(item);
   if (acceptedDifference) return acceptedDifference;
 

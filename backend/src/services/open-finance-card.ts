@@ -1,4 +1,5 @@
 import { hash } from './bank-statement-parser';
+import prisma from '../lib/prisma';
 import type { BankContext } from './bank-reconciliation.service';
 import { OpenFinanceError, personalClient, requireCardLink } from './open-finance-access';
 import type { PluggyBill } from './pluggy-client';
@@ -12,7 +13,12 @@ function publicBill(accountKey: string, bill: PluggyBill) {
   };
 }
 
-export async function listCardBills(context: BankContext) {
+// A movement can acquire a bill later. Its opaque identity must not include that bill.
+export function cardMovementKey(accountKey: string, movementId: string) {
+  return hash(accountKey + ':' + movementId);
+}
+
+export async function readUnassignedCardActivity(context: BankContext) {
   const { link } = await requireCardLink(context);
   const client = personalClient(context, link.itemId);
   const { bills, movements } = await client.getCardStatement(link.remoteAccountId, link.itemId);
@@ -22,9 +28,33 @@ export async function listCardBills(context: BankContext) {
     bankName: link.bankName,
     maskedNumber: link.maskedNumber,
     bills: bills.map(bill => publicBill(accountKey, bill)),
-    // Unassigned entries are for reference only and cannot be submitted for import.
-    unassigned: movements.filter(row => !row.billId)
-      .map(({ date, description, amount, status }) => ({ date, description, amount, status }))
+    accountKey,
+    movements: movements.filter(row => !row.billId)
+  };
+}
+
+export async function listCardBills(context: BankContext) {
+  const { accountKey, bankName, maskedNumber, bills, movements } = await readUnassignedCardActivity(context);
+  const unassigned = movements.map(({ id, date, description, amount, status }) => ({
+    key: cardMovementKey(accountKey, id), date, description, amount, status
+  }));
+  const claimed = unassigned.length ? await prisma.creditCardReconciliationItem.findMany({
+    where: {
+      sourceItemId: { in: unassigned.map(row => row.key) },
+      session: {
+        accountId: context.accountId, account: { companyId: context.companyId },
+        createdBy: context.userId, sourceType: 'OPEN_FINANCE',
+        openFinanceAccountKey: accountKey, openFinanceBillKey: null
+      }
+    },
+    select: { sourceItemId: true, session: { select: { referenceMonth: true, referenceYear: true } } }
+  }) : [];
+  const references = new Map(claimed.map(({ sourceItemId, session }) => [
+    sourceItemId, String(session.referenceMonth).padStart(2, '0') + '/' + session.referenceYear
+  ]));
+  return {
+    bankName, maskedNumber, bills,
+    unassigned: unassigned.map(row => ({ ...row, assignedReference: references.get(row.key) }))
   };
 }
 
